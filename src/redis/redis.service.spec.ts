@@ -7,6 +7,7 @@ type MockRedisClient = EventEmitter & {
   disconnect: ReturnType<typeof vi.fn>;
   zadd: ReturnType<typeof vi.fn>;
   zrange: ReturnType<typeof vi.fn>;
+  zrevrange: ReturnType<typeof vi.fn>;
 };
 
 function createMockClient(): MockRedisClient {
@@ -15,6 +16,7 @@ function createMockClient(): MockRedisClient {
   emitter.disconnect = vi.fn();
   emitter.zadd = vi.fn();
   emitter.zrange = vi.fn();
+  emitter.zrevrange = vi.fn();
   return emitter;
 }
 
@@ -92,5 +94,14 @@ describe('RedisService', () => {
 
     await expect(service.zRange('feed:user-1', 0, -1)).resolves.toEqual(['post-1']);
     expect(mockClient.zrange).toHaveBeenCalledWith('feed:user-1', '0', '-1');
+  });
+
+  it('delegates zRevRange to the underlying client', async () => {
+    mockClient.zrevrange.mockResolvedValue(['post-2', 'post-1']);
+
+    const service = new RedisService(createConfigMock());
+
+    await expect(service.zRevRange('feed:user-1', 0, 19)).resolves.toEqual(['post-2', 'post-1']);
+    expect(mockClient.zrevrange).toHaveBeenCalledWith('feed:user-1', '0', '19');
   });
 });

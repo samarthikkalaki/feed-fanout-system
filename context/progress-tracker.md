@@ -68,7 +68,7 @@ Each completed feature spec gets one entry:
   **Post-review fix (structural):** the human found `ElasticsearchService`
   had the same cold-start bootstrap-blocking bug already fixed for Redis
   (spec 05) and Kafka (spec 04): `onModuleInit` did `await
-  this.client.ping()` before resolving, so Elasticsearch being unreachable
+this.client.ping()` before resolving, so Elasticsearch being unreachable
   at startup blocked/crashed Nest's bootstrap, breaking unrelated paths
   like `POST /posts`/`GET /users`. Fixed the same way as Redis/Kafka:
   `onModuleInit` is no longer async and fires a background
@@ -88,12 +88,13 @@ Each completed feature spec gets one entry:
   stop-on-destroy, and index/search delegation — 50 tests passing across
   all spec files, `tsc --noEmit` clean. Verified live end-to-end: with the
   Elasticsearch container stopped, a fresh `npm run start` logged `Nest
-  application successfully started` well before Elasticsearch's own
+application successfully started` well before Elasticsearch's own
   connection-error logs even began appearing, and `POST /users`, `GET
-  /users/:id`, `POST /posts` all worked normally (26ms for the post);
+/users/:id`, `POST /posts` all worked normally (26ms for the post);
   starting the container afterward (no app restart) produced
   `[ElasticsearchService] Connected to Elasticsearch` with no further
   action needed.
+
 - **Deviations from spec:** None — same reasoning as the Redis/Kafka
   fixes: spec 01's acceptance criteria ("Elasticsearch — `client.ping()`
   succeeds... logs a clear success line on boot") describes the happy-path
@@ -144,7 +145,7 @@ Each completed feature spec gets one entry:
   (1) `GET /users/:id/followers` returns `{ followerCount, followerIds }`
   — spec said "count and/or list" and acceptance criteria requires data
   usable for verifying fan-out targets (spec 05), so both are included.
-  (2) Duplicate *username* on `POST /users` returns `BadRequestException`
+  (2) Duplicate _username_ on `POST /users` returns `BadRequestException`
   (catching Prisma's `P2002`), mirroring the exact pattern the spec
   specifies for duplicate follows, even though the spec's "Error handling"
   section only calls this out explicitly for follows. `GET /users/:id` and
@@ -193,7 +194,7 @@ Each completed feature spec gets one entry:
   name remained) and `schema.prisma` on disk had no `Post` model —
   apparent leftover from an earlier, incomplete session that ran
   `prisma migrate dev` but never got the migration file saved. `prisma
-  migrate dev` refused to proceed and offered only `prisma migrate reset`,
+migrate dev` refused to proceed and offered only `prisma migrate reset`,
   which would have dropped the dev DB's existing data (7 Users, 2 Follows
   at the time). Flagged to the human per `ai-workflow-rules.md` rather than
   resolving unilaterally; approved path was to hand-write a
@@ -204,7 +205,7 @@ Each completed feature spec gets one entry:
 
   **Post-review fix (error handling, not connection lifecycle):** the
   human asked for the same cold-start resilience treatment already applied
-  to Redis/Kafka/Elasticsearch to be *investigated* for Prisma, but
+  to Redis/Kafka/Elasticsearch to be _investigated_ for Prisma, but
   explicitly not applied the same way, since Postgres is the source of
   truth and a write/read must still fail when it's unreachable — only the
   failure's shape was the actual bug. Investigated `PrismaService.onModuleInit`
@@ -215,7 +216,7 @@ Each completed feature spec gets one entry:
   query. Confirmed live: `[PrismaService] Connected to Postgres via Prisma`
   logged even with the Postgres container stopped. This log's honesty
   wasn't fixed (out of scope — the human asked to confirm the behavior and
-  fix the *downstream* error shape, not change Prisma's connection
+  fix the _downstream_ error shape, not change Prisma's connection
   lifecycle to match Redis/Kafka/ES; flagging that mismatch here rather
   than silently also changing `onModuleInit`). The actual query failure —
   confirmed live — surfaces as a `PrismaClientKnownRequestError` with
@@ -251,11 +252,12 @@ Each completed feature spec gets one entry:
   `POST /posts`, and `GET /users/:id` (an existing user, verified before
   stopping Postgres) each returned a clean
   `{"message":"Database is temporarily unavailable","error":"Service
-  Unavailable","statusCode":503}` instead of a stack-trace-shaped 500,
+Unavailable","statusCode":503}` instead of a stack-trace-shaped 500,
   with `[PrismaExceptionFilter] Postgres is unreachable` logged for each;
   starting Postgres back up resumed all three endpoints immediately with
   no app restart (confirmed via a fresh `POST /users` → 201, `GET
-  /users/:id` → 200, `POST /posts` → 201).
+/users/:id` → 200, `POST /posts` → 201).
+
 - **Deviations from spec:** None — Postgres is still required for every
   path that touches it, exactly as before; only the failure response
   shape changed.
@@ -293,14 +295,14 @@ Each completed feature spec gets one entry:
   (confirmed via `kafka-console-consumer`); killing the Kafka container and
   calling `POST /posts` still returned 201 (post persisted in Postgres) and
   logged a clear `[PostsService] Failed to publish post.created event for
-  post <id>` error line; restarting Kafka and creating a new post
+post <id>` error line; restarting Kafka and creating a new post
   afterward published successfully again immediately, with no producer
   crash or stuck state from the earlier failure.
 - **Deviations from spec:** None from the spec's own scope.
 - **Notes:** Flagged (not silently resolved) during verification: with
   Kafka killed, `POST /posts` still returned 201 as required, but took
   ~17s to do so — KafkaJS's default producer retry policy (5 retries,
-  exponential backoff) runs *inside* the single `producer.send()` call
+  exponential backoff) runs _inside_ the single `producer.send()` call
   before it finally rejects, and `PostsService` awaits that call before
   responding. This isn't `PostsService` adding its own retry loop (the
   spec's "not retried synchronously inside the request" line, read
@@ -363,15 +365,16 @@ Each completed feature spec gets one entry:
   messages to the handler, and retries until the consumer starts running —
   41 tests passing across all spec files, `tsc --noEmit` clean. Verified
   live end-to-end: with the Kafka container stopped, a fresh `npm run
-  start` logged `Nest application successfully started` and `Application
-  is running on port 3000` while kafkajs's own connection-error logs
+start` logged `Nest application successfully started` and `Application
+is running on port 3000` while kafkajs's own connection-error logs
   repeated in the background; `POST /users` (200 on the following `GET
-  /users/:id`) and `POST /posts` (200 on the following `GET /posts/:id`)
+/users/:id`) and `POST /posts` (200 on the following `GET /posts/:id`)
   both worked normally. Starting the Kafka container afterward (no app
   restart) produced `[KafkaService] Consumer feed-fanout-consumer
-  subscribed to post.created` and `[KafkaService] Connected to Kafka`, and
+subscribed to post.created` and `[KafkaService] Connected to Kafka`, and
   a subsequent `POST /posts` published successfully with no "Failed to
   publish" error logged.
+
 - **Deviations from spec:** None — same reasoning as the Redis fix under
   spec 05: spec 04's acceptance criteria describes the happy-path
   definition of a successful connection, not a requirement that a failed
@@ -380,7 +383,7 @@ Each completed feature spec gets one entry:
   **Post-review fix (log noise):** the retry loops above made a real
   Kafka outage very noisy: kafkajs's own default console logger repeats
   `[Connection] Connection error` and `[BrokerPool] Failed to connect to
-  seed broker` once per internal sub-attempt of its own bounded connect
+seed broker` once per internal sub-attempt of its own bounded connect
   retrier, on top of `KafkaService`'s own one-line-per-outer-attempt
   summary — redundant once that summary exists. The human asked for this
   fixed via kafkajs's log configuration specifically, not by widening the
@@ -414,8 +417,9 @@ Each completed feature spec gets one entry:
   `[Consumer] Starting` / `[ConsumerGroup] Consumer has joined the group`
   INFO lines passing through untouched, immediately followed by
   `KafkaService`'s own `Connected to Kafka` / `Consumer
-  feed-fanout-consumer subscribed to post.created` lines — still zero
+feed-fanout-consumer subscribed to post.created` lines — still zero
   suppressed-namespace noise throughout.
+
 - **Deviations from spec:** None.
 
   **Post-review fix (send-path latency — required two attempts):** the
@@ -425,19 +429,19 @@ Each completed feature spec gets one entry:
   via kafkajs's own default producer retry rather than any code this
   project wrote.
 
-  *First attempt (insufficient — corrected same session):* set the
+  _First attempt (insufficient — corrected same session):_ set the
   producer's own `retry: { retries: 1 }`, since `retries: 0` outright
   (the literal ask) throws at construction for an idempotent producer
   ("Idempotent producer must allow retries to protect against transient
   errors" — confirmed directly against the installed kafkajs) — flagged
   to the human, who chose `retries: 1` over dropping `idempotent: true`.
-  Live verification of *that* fix still showed ~21s, disproving it before
+  Live verification of _that_ fix still showed ~21s, disproving it before
   it was reported as done. Root cause, found by reading
   `node_modules/kafkajs/src/producer/sendMessages.js` and
   `.../cluster/brokerPool.js`: a failed `send()` on an already-connected
   producer doesn't consult the producer's own retry option at all for a
   full disconnect — it first tries `cluster.connect()` again, which uses
-  the separate *client-level* `retry` (still kafkajs's default 5 retries,
+  the separate _client-level_ `retry` (still kafkajs's default 5 retries,
   ~10s), and the resulting `KafkaJSNumberOfRetriesExceeded` is
   unconditionally non-retriable, so the producer-level retry count never
   even gets consulted. This is the same client-level setting
@@ -449,8 +453,8 @@ Each completed feature spec gets one entry:
   retry-forever behavior or 5s spacing) a net improvement, not a
   regression.
 
-  *Second attempt (verified working):* client-level `retry: { retries: 0
-  }` on the `Kafka` client construction, **plus** keeping the producer-
+  _Second attempt (verified working):_ client-level `retry: { retries: 0
+}` on the `Kafka` client construction, **plus** keeping the producer-
   level `retry: { retries: 1 }` from the first attempt — dropping the
   producer-level override once the client-level change landed reintroduced
   the exact same construction-time crash as the very first attempt,
@@ -469,10 +473,10 @@ Each completed feature spec gets one entry:
   201 in ~74ms (this path fails even faster than the other two, via
   `messageProducer.js`'s own `connectionStatus` check, since the producer
   never reached `CONNECTED` at all) with `[PostsService] Failed to publish
-  ... KafkaJSError: The producer is disconnected` logged; (2) producer
+... KafkaJSError: The producer is disconnected` logged; (2) producer
   already connected, Kafka stopped mid-flight, `POST /posts` → 201 in
   ~36ms with `[PostsService] Failed to publish ...
-  KafkaJSNonRetriableError: Connection error:` logged (matches the
+KafkaJSNonRetriableError: Connection error:` logged (matches the
   originally-reported scenario exactly); (3) Kafka back up, `POST /posts`
   → 201 in ~59ms with no failure logged. Baseline with Kafka up throughout
   (no restart) was ~43-53ms before any outage, confirming the fix adds no
@@ -480,6 +484,7 @@ Each completed feature spec gets one entry:
   44 tests passing (unchanged — the mocked-`kafkajs` unit tests don't
   exercise this real-library interaction, which is exactly why the live
   verification mattered here).
+
 - **Deviations from spec:** None.
 
 ### 05 - kafka-consumer-fanout
@@ -542,7 +547,7 @@ Each completed feature spec gets one entry:
   `.on('error', ...)` listener attached — a gap against code-standards.md's
   "no silent/unhandled errors" intent and spec 05's error-handling section.
   Fixed by attaching `this.client.on('error', (error) =>
-  this.logger.error('Redis client error', error))` in `RedisService`'s
+this.logger.error('Redis client error', error))` in `RedisService`'s
   constructor, alongside client creation. Minor mismatch per
   ai-workflow-rules.md (missing log line via the wrong channel) — patched
   in place, not regenerated. Re-verified live: stopping Redis now produces
@@ -579,14 +584,15 @@ Each completed feature spec gets one entry:
   passing across all spec files, `tsc --noEmit` clean. Verified live end-to-
   end: with the Redis container stopped, a fresh `npm run start` logged
   `Nest application successfully started` while `[RedisService] Redis
-  client error` repeated in the background, and `POST /posts` (plus
+client error` repeated in the background, and `POST /posts` (plus
   `POST /users`, `POST /follows`) returned 201 normally; starting the Redis
   container afterward (no app restart) produced `[RedisService] Connected
-  to Redis` and a subsequent post's fan-out appeared correctly in the
-  follower's `feed:{userId}` sorted set — notably, a post created *while*
+to Redis` and a subsequent post's fan-out appeared correctly in the
+  follower's `feed:{userId}` sorted set — notably, a post created _while_
   Redis was still down also showed up after reconnect, since ioredis's
   default offline command queue held that `zAdd` until the connection came
   back, rather than dropping it.
+
 - **Deviations from spec:** None — spec 01's acceptance criteria ("Redis —
   `ioredis`'s `.connect()` resolves... logs a clear success line on boot")
   describes the happy-path definition of a successful connection, not a
@@ -595,7 +601,73 @@ Each completed feature spec gets one entry:
 
 ### 06 - feed-read-endpoint
 
-- **Status:** Not started
+- **Status:** Done
+- **What was built:** `GET /feed?userId={userId}&limit={limit}&offset={offset}`
+  in the existing `feed` module. `FeedController` validates query params via
+  a new `GetFeedDto` (`userId` required UUID; `limit` optional, default 20,
+  `@Max(50)`; `offset` optional, default 0, `@Min(0)`) and delegates to
+  `FeedService.getFeed`. `FeedService` (1) calls `UsersService.findById`
+  (now exported from `UsersModule`) to validate `userId`, letting its
+  existing `NotFoundException` propagate; (2) calls the new
+  `RedisService.zRevRange('feed:{userId}', offset, offset + limit - 1)`
+  (added alongside the existing `zRange`, same thin generic-wrapper pattern)
+  to get post IDs newest-first, returning `[]` immediately if none; (3)
+  hydrates via the new `PostsService.findManyByIds` (a plain
+  `prisma.post.findMany({ where: { id: { in: ids } } })`, no ordering
+  promised, now exported from `PostsModule`); (4) re-orders the hydrated
+  posts to match the Redis ID order (via a `Map` lookup keyed by post ID)
+  before mapping each to the spec's response shape
+  (`{ postId, authorId, content, createdAt }`, `createdAt` as
+  `.toISOString()` — note the response uses `postId`, not the Prisma model's
+  `id`). A Redis read failure is caught, logged, and rethrown as
+  `InternalServerErrorException` (500) — no empty-array fallback. No
+  Postgres access from `feed` beyond the `PostsService` call — no direct
+  `PrismaService` injection in this module, per the spec's module-boundary
+  requirement. No celebrity read-time merge (spec 09, untouched). Unit tests
+  added: `feed.service.spec.ts` (6 tests: not-found propagation, empty
+  Redis result short-circuits before hydration, correct offset/limit window
+  passed to `zRevRange`, re-ordering hydrated results against
+  deliberately-scrambled Postgres return order, dropping a post ID with no
+  matching Postgres row instead of throwing, Redis failure surfaces as 500);
+  `redis.service.spec.ts` gained a `zRevRange` delegation test;
+  `posts.service.spec.ts` gained a `findManyByIds` test — 69 tests passing
+  across all spec files, `tsc --noEmit` and `nest build` both clean.
+  Verified against the live stack end-to-end: created an author, a
+  follower, and a follow relationship, then three posts (fanned out via the
+  existing spec-05 consumer); `GET /feed` for the follower returned all
+  three newest-first; `limit=1` with `offset=0/1/2` paged through them one
+  at a time in the same order; the author's own feed (no one posts to it)
+  returned `[]`/200; a random non-existent `userId` returned 404; `limit=51`
+  and `offset=-1` both returned 400 with the `class-validator` message;
+  omitting `userId` returned 400. Also verified the Redis-down case
+  specifically: stopping the Redis container mid-session made `GET /feed`
+  return a clean `{"statusCode":500,"message":"Failed to read
+feed",...}` instead of a stack trace or a silent `[]`, and restarting
+  Redis immediately restored correct, correctly-ordered results with no app
+  restart needed.
+- **Deviations from spec:** None. One implementation detail the spec didn't
+  specify, flagged here rather than picked silently: whether `limit=0` or a
+  non-integer `limit`/`offset` should be accepted. The spec's error-handling
+  section only calls out "`limit` above the max" and "a negative `offset`"
+  as explicit 400 cases. Added `@IsInt()` and `@Min(1)` on `limit` (on top
+  of the spec's own `@Max(50)`) since a `limit` of 0 or negative doesn't
+  correspond to any sensible page size and the endpoint's stated purpose is
+  "number of posts to return" — treated as a reasonable interpretation of
+  the existing constraint rather than a new one, not as scope creep, but
+  called out per ai-workflow-rules.md's ambiguity-flagging guidance.
+- **Notes:** `PostsModule` and `UsersModule` now both export their service
+  (`exports: [PostsService]` / `exports: [UsersService]`), mirroring the
+  pattern `FollowsModule` already used for spec 05's `FanoutConsumer` — pure
+  wiring needed for `FeedModule` to consume both via their exported
+  providers, not a scope change. A silent design choice worth surfacing:
+  `FeedService.getFeed` drops any post ID present in Redis but missing from
+  Postgres's `findMany` result (e.g. would happen if a post were ever
+  deleted) rather than throwing or leaving a hole — untestable as a live
+  scenario right now since there's no delete-post endpoint anywhere in the
+  locked MVP scope, but included as a defensive guard since Postgres's `in`
+  filter naturally returns fewer rows than requested IDs if any are
+  missing, and silently including `undefined` in the response would be
+  worse than silently omitting a stale ID.
 
 ### 07 - elasticsearch-search
 

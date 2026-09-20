@@ -13,6 +13,7 @@ function createPrismaMock() {
     post: {
       create: vi.fn(),
       findUnique: vi.fn(),
+      findMany: vi.fn(),
     },
   } as unknown as PrismaService;
 }
@@ -116,6 +117,18 @@ describe('PostsService', () => {
       vi.mocked(prisma.post.findUnique).mockResolvedValue(null);
 
       await expect(service.findById('missing')).rejects.toBeInstanceOf(NotFoundException);
+    });
+  });
+
+  describe('findManyByIds', () => {
+    it('queries Postgres with an "id in" filter and returns whatever it resolves', async () => {
+      const posts = [makePost({ id: 'post-1' }), makePost({ id: 'post-2' })];
+      vi.mocked(prisma.post.findMany).mockResolvedValue(posts);
+
+      await expect(service.findManyByIds(['post-1', 'post-2'])).resolves.toEqual(posts);
+      expect(prisma.post.findMany).toHaveBeenCalledWith({
+        where: { id: { in: ['post-1', 'post-2'] } },
+      });
     });
   });
 });

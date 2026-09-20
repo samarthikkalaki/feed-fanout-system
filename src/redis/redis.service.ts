@@ -43,4 +43,8 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
   async zRange(key: string, start: number, stop: number): Promise<string[]> {
     return this.client.zrange(key, String(start), String(stop));
   }
+
+  async zRevRange(key: string, start: number, stop: number): Promise<string[]> {
+    return this.client.zrevrange(key, String(start), String(stop));
+  }
 }

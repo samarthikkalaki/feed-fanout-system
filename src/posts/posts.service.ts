@@ -60,4 +60,11 @@ export class PostsService {
     }
     return post;
   }
+
+  // No ordering guarantee on the returned array — Postgres doesn't promise
+  // result order matches `ids`. Callers that need a specific order (e.g.
+  // FeedService, newest-first from Redis) must re-order themselves.
+  async findManyByIds(ids: string[]): Promise<Post[]> {
+    return this.prisma.post.findMany({ where: { id: { in: ids } } });
+  }
 }
