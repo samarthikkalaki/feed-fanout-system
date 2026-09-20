@@ -487,6 +487,63 @@ KafkaJSNonRetriableError: Connection error:` logged (matches the
 
 - **Deviations from spec:** None.
 
+  **Post-review fix (consumer restart storm — regression from the
+  send-latency fix above):** the human confirmed a real regression from
+  the client-level `retries: 0` set in the previous entry. It was applied to
+  the one shared `Kafka()` client, so it also governed the *consumer*:
+  kafkajs's built-in crash-restart waits `e.retryTime` before restarting
+  (`consumer/index.js:293`), which comes from the cluster-level retrier — and
+  with `retries: 0` that collapsed from 5-13s to ~300ms. Measured during a
+  5-minute outage: **982 consumer restarts and ~5,600 log lines** (~3
+  restarts/second, each with a stack trace), hammering the broker. It
+  self-healed, so the earlier "Kafka didn't reconnect" report was not a
+  functional failure (both cold-start and mid-flight recovery worked) — but
+  the storm was real. Also confirmed the recovery was invisible: the loops
+  that print `Connected to Kafka`/`subscribed to` exit after first success,
+  so a consumer recovering through kafkajs's own crash-restart logged
+  nothing from this service.
+  *Was a second client actually necessary? Verified, not assumed:* every
+  `producer()`/`consumer()` builds its own `Cluster` from the client
+  constructor's `retry` alone (`node_modules/kafkajs/src/index.js`,
+  `CREATE_CLUSTER`) — no per-producer/per-consumer override exists. Probed
+  empirically as well: on a shared `retries: 0` client, a consumer created
+  with `retry: { initialRetryTime: 3000 }` honored it for the first restart
+  only, then fell back to ~300ms (23 restarts in 14s). So `KafkaService` now
+  builds two clients from one shared base config: `producerClient` with
+  `retry: { retries: 0 }` (the producer keeps its explicit `retries: 1` for
+  the idempotent-producer minimum) and `consumerClient` with kafkajs's
+  default retry; `createConsumer` uses the latter. New
+  `logRecoveryAfterCrash`, registered per consumer in `subscribe()`: a
+  `CRASH` event arms a flag and the next `GROUP_JOIN` logs `Consumer
+  {group} recovered after a crash and rejoined the group for {topic}` — the
+  flag matters because `GROUP_JOIN` also fires for the first join and for
+  ordinary rebalances, neither of which is a recovery. `kafka.service.spec.ts`
+  gained 5 tests (mock now records each `new Kafka()` config): producer
+  client has `retries: 0`, consumer client has none, the split is per-role,
+  producer keeps `retries: 1`, and recovery logging fires once per crash and
+  not for first joins or later rebalances — 75 tests passing, `tsc --noEmit`
+  clean. Verified live, with exactly one consumer-group member present
+  throughout (checked against the broker, since stray `nest start --watch`
+  processes were a known confound): **Kafka stopped ~2 minutes with the app
+  running** — 7 consumer restarts (was ~390 at the old rate) with delays
+  300 → 7380 → 8380 → 7644 → 14512 → 6632 → 11008ms, 85 log lines total, and
+  producer fail-fast preserved (`POST /posts` mid-outage: 201 in 18ms, one
+  "Failed to publish" logged); after starting Kafka, `Consumer … recovered
+  after a crash and rejoined the group` logged ~33s later (Kafka's own boot
+  time), group `Stable`/1 member, publish and fan-out worked. **All four
+  stopped then started together, app running** — recovery line ~33s after
+  start, publish and fan-out worked, 4 restarts / 313 log lines across the
+  whole scenario. **App cold-started with all four down, then all started**
+  — producer loop retried every 5s, then `Connected to Kafka` and
+  `subscribed to post.created` both logged, group `Stable`, publish and
+  fan-out worked. **Remaining gap, not fixed:** the *producer* still
+  recovers silently in the mid-flight case (it reconnects lazily on its next
+  `send()`, and nothing logs it); a publish attempted during the outage is
+  dropped (logged, per spec 04 — no outbox, which is future scope).
+- **Deviations from spec:** None. Spec 04's and spec 05's own text was
+  updated to record the split-client requirement (spec 04's `retries: 0`
+  bullet had said "client-level" without saying whose client).
+
 ### 05 - kafka-consumer-fanout
 
 - **Status:** Done
@@ -668,6 +725,38 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
   filter naturally returns fewer rows than requested IDs if any are
   missing, and silently including `undefined` in the response would be
   worse than silently omitting a stale ID.
+
+  **Post-review fix (latency):** the human found `GET /feed` took 75+
+  seconds to return its 500 with Redis down — the spec's "500, no silent
+  empty array" behavior was right, but it arrived only after ioredis had
+  parked the command on its offline queue (`enableOfflineQueue` defaults to
+  `true`) and waited for `maxRetriesPerRequest` (default 20) reconnect
+  attempts to fail — 21 attempts at ioredis's default backoff (50ms doubling
+  to a 5s cap) is ~76s (confirmed in `node_modules/ioredis/built/redis/
+  event_handler.js`'s `closeHandler` and `Redis.js`'s `sendCommand`).
+  Reproduced in isolation first: default options rejected after **70.6s**
+  with `MaxRetriesPerRequestError`. Fixed with `enableOfflineQueue: false`
+  in `RedisService`'s client options, so a command issued while there's no
+  live connection is rejected immediately. `maxRetriesPerRequest: 0` was
+  considered and rejected: it only flushes the queue on the *next*
+  reconnect attempt, so a command could still wait up to a full backoff
+  interval (5s+). Reconnection itself is unaffected (`retryStrategy` still
+  retries in the background). Added a `redis.service.spec.ts` test pinning
+  the option (the mocked ioredis can't exercise the real behavior) — 70
+  tests passing, `tsc --noEmit` clean. Verified live: isolated fail-fast
+  rejection in **0ms**; `GET /feed` with Redis stopped returned the spec's
+  500 in **15ms** right after the stop and **11ms** ~13s later (deep in
+  backoff) with the `FeedService` error logged, `GET /users/:id` unaffected;
+  restarting Redis logged `Connected to Redis` with no app restart, and
+  `GET /feed` plus a new post's fan-out worked immediately after.
+  **Tradeoff to be aware of (not new scope):** the offline queue was also
+  silently replaying spec-05 fan-out `zAdd`s issued during a short Redis
+  outage (I'd noted a post created during an outage appearing after
+  reconnect); with it off, those writes now fail fast and are dropped
+  (per-follower error logged, as spec 05 already specifies) — a real
+  replay/retry mechanism belongs to spec 09's DLQ/retry work. Also,
+  commands issued before the connection is first `ready` (e.g. a request in
+  the first milliseconds of boot) are rejected rather than queued.
 
 ### 07 - elasticsearch-search
 

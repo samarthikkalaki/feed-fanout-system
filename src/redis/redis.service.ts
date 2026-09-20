@@ -10,6 +10,17 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
   constructor(private readonly configService: ConfigService) {
     this.client = new Redis(this.configService.getOrThrow<string>('REDIS_URL'), {
       lazyConnect: true,
+      // Fail commands immediately when there's no live connection, instead of
+      // parking them on ioredis's offline queue. By default a command issued
+      // while Redis is down waits until `maxRetriesPerRequest` (20) reconnect
+      // attempts have failed before being rejected — at ioredis's default
+      // backoff (50ms doubling to a 5s cap) that's ~76s, which is how long
+      // GET /feed hung with Redis down. `maxRetriesPerRequest: 0` isn't a
+      // substitute: it only flushes the queue on the *next* reconnect attempt,
+      // so a command could still wait up to a full backoff interval (5s+).
+      // Reconnection itself is unaffected — retryStrategy still retries in the
+      // background; this only changes what a command does while it's waiting.
+      enableOfflineQueue: false,
     });
     // ioredis emits 'error' on every connection-level failure (including
     // each retry while Redis is down); without a listener it falls back to

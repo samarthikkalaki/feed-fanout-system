@@ -15,10 +15,11 @@ process.emitWarning = ((warning: string | Error, ...args: unknown[]) => {
   return (originalEmitWarning as (...a: unknown[]) => void)(warning, ...args);
 }) as typeof process.emitWarning;
 
-// kafkajs's own connect() retrier is bounded (5 attempts, exponential
-// backoff, then it rejects for good) rather than retrying forever the way
-// ioredis does — so getting "keeps trying until Kafka becomes reachable,
-// no app restart needed" requires wrapping it in our own unbounded loop.
+// kafkajs's own connect() retrier is bounded (5 attempts on the consumer's
+// default client, 0 on the producer's — either way it rejects for good)
+// rather than retrying forever the way ioredis does — so getting "keeps
+// trying until Kafka becomes reachable, no app restart needed" requires
+// wrapping it in our own unbounded loop.
 // This is only for the initial-connection cold-start case; once a producer
 // or consumer has connected successfully once, kafkajs's own per-request
 // broker handling already recovers transparently from a later outage (see
@@ -70,42 +71,50 @@ export function kafkaLogCreator() {
 @Injectable()
 export class KafkaService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(KafkaService.name);
-  private readonly kafka: Kafka;
+  private readonly producerClient: Kafka;
+  private readonly consumerClient: Kafka;
   private readonly producer: Producer;
   private readonly consumers: Consumer[] = [];
   private shuttingDown = false;
 
   constructor(private readonly configService: ConfigService) {
-    this.kafka = new Kafka({
+    const clientConfig = {
       clientId: 'feed-fanout',
       brokers: [this.configService.getOrThrow<string>('KAFKA_BROKER')],
       logCreator: kafkaLogCreator,
-      // This is the *client-level* retry — how many times kafkajs retries
-      // establishing a broker connection before giving up on that attempt.
-      // It's what actually governs the 20+ second POST /posts delay when
-      // Kafka is down: a failed producer.send() doesn't just consult the
-      // producer's own retry option — kafkajs's sendMessages() first tries
-      // to reconnect the cluster via this same client-level retrier before
-      // giving up (confirmed by reading
-      // node_modules/kafkajs/src/producer/sendMessages.js and
-      // .../cluster/brokerPool.js, and by an isolated timing test against a
-      // stopped Kafka container: ~10s per send() with the default retries:5,
-      // ~5ms with retries:0). It's also what connectProducerWithRetry/
-      // runConsumerWithRetry below wrap — dropping it to 0 doesn't change
-      // their retry-forever behavior or 5s spacing, it just makes each
-      // individual attempt fail immediately instead of burning ~10s on its
-      // own internal sub-retries first.
-      retry: { retries: 0 },
-    });
+    };
+    // Two separate kafkajs clients, because the setting that matters here can
+    // only be chosen per client: every producer()/consumer() builds its own
+    // Cluster from the client constructor's `retry` alone, with no
+    // per-producer/per-consumer override (node_modules/kafkajs/src/index.js,
+    // CREATE_CLUSTER) — and that cluster-level retrier is what drives
+    // connection retries, the reconnect a failed send() attempts before giving
+    // up, AND the delay kafkajs's own crash-restart waits before restarting a
+    // consumer (`retryTime` in consumer/index.js). Producer and consumer want
+    // opposite things from it, and a consumer-level `retry` can't compensate
+    // (probed directly: with a shared retries:0 client, a consumer asking for
+    // a 3s backoff honored it once, then fell back to ~300ms restarts).
+    //
+    // Producer client: retries: 0. A failed producer.send() first tries to
+    // reconnect the cluster through this retrier before giving up (see
+    // node_modules/kafkajs/src/producer/sendMessages.js), so with the default
+    // (5 retries, ~10s) POST /posts stalled 20+ seconds when Kafka was down;
+    // with 0 it fails in milliseconds and PostsService logs it immediately.
+    this.producerClient = new Kafka({ ...clientConfig, retry: { retries: 0 } });
+    // Consumer client: kafkajs's default retry, on purpose. With retries: 0
+    // its crash-restart delay collapsed to ~300ms — 982 restarts and ~5,600
+    // log lines in a 5-minute outage, hammering the broker. The default
+    // backoff grows (seconds, not milliseconds) between restarts.
+    this.consumerClient = new Kafka(clientConfig);
     // idempotent producer protects against duplicate publishes if the producer
     // itself retries a send internally, per feature-spec 04.
     //
     // retry.retries here is NOT independent of the client-level retry above:
-    // kafka.producer() merges it in as this producer's own base default
-    // (`{ ...clientRetry, ...producerRetry }`, in
+    // producerClient.producer() merges it in as this producer's own base
+    // default (`{ ...clientRetry, ...producerRetry }`, in
     // node_modules/kafkajs/src/index.js's producer() method) — so without an
     // explicit override, this producer would silently inherit retries: 0 from
-    // the client, and kafkajs hard-rejects that combination for an idempotent
+    // its client, and kafkajs hard-rejects that combination for an idempotent
     // producer at construction time ("Idempotent producer must allow retries
     // to protect against transient errors" — hit this directly while
     // verifying live). 1 is the lowest value kafkajs accepts here. It's a
@@ -115,8 +124,8 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
     // the right response; the "Kafka is unreachable" case is a
     // KafkaJSNumberOfRetriesExceeded from the client-level retrier, which
     // kafkajs treats as non-retriable regardless of this setting, so it
-    // still fails fast — confirmed via the same isolated test.
-    this.producer = this.kafka.producer({ idempotent: true, retry: { retries: 1 } });
+    // still fails fast.
+    this.producer = this.producerClient.producer({ idempotent: true, retry: { retries: 1 } });
     // Fires on every successful connect() call, including a later one from
     // the retry loop below, so one listener covers both first-connect and
     // cold-start-recovery logging.
@@ -160,7 +169,7 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
   }
 
   createConsumer(groupId: string): Consumer {
-    return this.kafka.consumer({ groupId });
+    return this.consumerClient.consumer({ groupId });
   }
 
   // Generic subscribe helper: connects a consumer, subscribes it to a topic,
@@ -176,7 +185,27 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
   async subscribe<T>(groupId: string, topic: string, onMessage: (payload: T) => Promise<void>): Promise<void> {
     const consumer = this.createConsumer(groupId);
     this.consumers.push(consumer);
+    this.logRecoveryAfterCrash(consumer, groupId, topic);
     void this.runConsumerWithRetry(consumer, groupId, topic, onMessage);
+  }
+
+  // Once a consumer has started running, a lost connection is handled by
+  // kafkajs's own crash-restart, not by runConsumerWithRetry (which has long
+  // since returned) — so nothing in this service ever logged that the consumer
+  // was back; the only trace was kafkajs's internal "[Consumer] Starting" /
+  // "[ConsumerGroup] Consumer has joined the group" lines, buried among its
+  // crash logs. GROUP_JOIN also fires for the first join and for ordinary
+  // rebalances, so it only counts as a recovery when a CRASH preceded it.
+  private logRecoveryAfterCrash(consumer: Consumer, groupId: string, topic: string): void {
+    let crashed = false;
+    consumer.on(consumer.events.CRASH, () => {
+      crashed = true;
+    });
+    consumer.on(consumer.events.GROUP_JOIN, () => {
+      if (!crashed) return;
+      crashed = false;
+      this.logger.log(`Consumer ${groupId} recovered after a crash and rejoined the group for ${topic}`);
+    });
   }
 
   private async runConsumerWithRetry<T>(

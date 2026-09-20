@@ -12,7 +12,12 @@ type MockProducer = {
   emit: (eventName: string) => void;
 };
 
+const CONSUMER_EVENTS = { CRASH: 'consumer.crash', GROUP_JOIN: 'consumer.group_join' };
+
 type MockConsumer = {
+  events: typeof CONSUMER_EVENTS;
+  on: ReturnType<typeof vi.fn>;
+  emit: (eventName: string) => void;
   connect: ReturnType<typeof vi.fn>;
   subscribe: ReturnType<typeof vi.fn>;
   run: ReturnType<typeof vi.fn>;
@@ -38,7 +43,17 @@ function createMockProducer(): MockProducer {
 }
 
 function createMockConsumer(): MockConsumer {
+  const listeners = new Map<string, Array<() => void>>();
   return {
+    events: CONSUMER_EVENTS,
+    on: vi.fn((eventName: string, listener: () => void) => {
+      const existing = listeners.get(eventName) ?? [];
+      existing.push(listener);
+      listeners.set(eventName, existing);
+    }),
+    emit: (eventName: string) => {
+      (listeners.get(eventName) ?? []).forEach((listener) => listener());
+    },
     connect: vi.fn().mockResolvedValue(undefined),
     subscribe: vi.fn().mockResolvedValue(undefined),
     run: vi.fn().mockResolvedValue(undefined),
@@ -49,6 +64,15 @@ function createMockConsumer(): MockConsumer {
 let mockProducer: MockProducer;
 let mockConsumer: MockConsumer;
 
+type MockKafkaInstance = {
+  config: { retry?: { retries: number } };
+  producer: ReturnType<typeof vi.fn>;
+  consumer: ReturnType<typeof vi.fn>;
+};
+// Every `new Kafka(...)` the service makes, in order, so tests can tell the
+// producer's client from the consumer's client.
+let kafkaInstances: MockKafkaInstance[] = [];
+
 // Matches kafkajs's real `logLevel` enum values (types/index.d.ts) — kept in
 // sync manually since 'kafkajs' is mocked wholesale below, so KafkaService's
 // own `import { logLevel } from 'kafkajs'` resolves to this, not the real one.
@@ -57,11 +81,14 @@ const KAFKA_LOG_LEVEL = { NOTHING: 0, ERROR: 1, WARN: 2, INFO: 4, DEBUG: 5 };
 vi.mock('kafkajs', () => ({
   // A plain function, not an arrow function: `new Kafka(...)` in the
   // service under test requires something callable with `new`.
-  Kafka: vi.fn().mockImplementation(function (this: unknown) {
-    return {
-      producer: () => mockProducer,
-      consumer: () => mockConsumer,
+  Kafka: vi.fn().mockImplementation(function (this: unknown, config: MockKafkaInstance['config']) {
+    const instance: MockKafkaInstance = {
+      config,
+      producer: vi.fn(() => mockProducer),
+      consumer: vi.fn(() => mockConsumer),
     };
+    kafkaInstances.push(instance);
+    return instance;
   }),
   logLevel: KAFKA_LOG_LEVEL,
 }));
@@ -78,6 +105,7 @@ describe('KafkaService', () => {
     vi.useFakeTimers();
     mockProducer = createMockProducer();
     mockConsumer = createMockConsumer();
+    kafkaInstances = [];
   });
 
   afterEach(() => {
@@ -191,6 +219,73 @@ describe('KafkaService', () => {
 
       expect(mockConsumer.connect).toHaveBeenCalledTimes(2);
       expect(mockConsumer.run).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('separate producer and consumer clients', () => {
+    it('builds the producer from a client with retries: 0 and the consumer from a client with kafkajs\'s default retry', async () => {
+      const service = new KafkaService(createConfigMock());
+      await service.subscribe('group-1', 'topic-1', vi.fn());
+
+      expect(kafkaInstances).toHaveLength(2);
+      const producerClient = kafkaInstances.find((instance) => instance.producer.mock.calls.length > 0)!;
+      const consumerClient = kafkaInstances.find((instance) => instance.consumer.mock.calls.length > 0)!;
+
+      expect(producerClient).not.toBe(consumerClient);
+      expect(producerClient.config.retry).toEqual({ retries: 0 });
+      // No `retry` key at all => kafkajs's own default (growing backoff), not zeroed out.
+      expect(consumerClient.config.retry).toBeUndefined();
+      expect(producerClient.consumer).not.toHaveBeenCalled();
+      expect(consumerClient.producer).not.toHaveBeenCalled();
+    });
+
+    it('keeps the producer at retries: 1 so the idempotent producer accepts the client-level 0', () => {
+      new KafkaService(createConfigMock());
+
+      const producerClient = kafkaInstances.find((instance) => instance.producer.mock.calls.length > 0)!;
+      expect(producerClient.producer).toHaveBeenCalledWith({ idempotent: true, retry: { retries: 1 } });
+    });
+  });
+
+  describe('consumer crash recovery logging', () => {
+    async function subscribeAndSpy() {
+      const service = new KafkaService(createConfigMock());
+      const logger = (service as unknown as { logger: { log: (message: string) => void } }).logger;
+      const logSpy = vi.spyOn(logger, 'log');
+      await service.subscribe('group-1', 'topic-1', vi.fn());
+      await vi.advanceTimersByTimeAsync(0);
+      logSpy.mockClear(); // drop the first-start "subscribed" line; only recovery lines matter here
+      return logSpy;
+    }
+
+    it('logs when the consumer rejoins its group after a crash', async () => {
+      const logSpy = await subscribeAndSpy();
+
+      mockConsumer.emit(CONSUMER_EVENTS.CRASH);
+      mockConsumer.emit(CONSUMER_EVENTS.GROUP_JOIN);
+
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('recovered after a crash'));
+    });
+
+    it('does not log a recovery for a group join that no crash preceded (first start or a plain rebalance)', async () => {
+      const logSpy = await subscribeAndSpy();
+
+      mockConsumer.emit(CONSUMER_EVENTS.GROUP_JOIN);
+      mockConsumer.emit(CONSUMER_EVENTS.GROUP_JOIN);
+
+      expect(logSpy).not.toHaveBeenCalled();
+    });
+
+    it('logs one recovery per crash, not one per later rebalance', async () => {
+      const logSpy = await subscribeAndSpy();
+
+      mockConsumer.emit(CONSUMER_EVENTS.CRASH);
+      mockConsumer.emit(CONSUMER_EVENTS.CRASH); // crashed again while still restarting
+      mockConsumer.emit(CONSUMER_EVENTS.GROUP_JOIN);
+      mockConsumer.emit(CONSUMER_EVENTS.GROUP_JOIN); // ordinary rebalance afterwards
+
+      expect(logSpy).toHaveBeenCalledTimes(1);
     });
   });
 

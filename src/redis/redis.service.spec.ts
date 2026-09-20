@@ -42,6 +42,17 @@ describe('RedisService', () => {
     mockClient = createMockClient();
   });
 
+  it('constructs the client with the offline queue disabled so commands fail fast while Redis is down', async () => {
+    const { Redis } = await import('ioredis');
+
+    new RedisService(createConfigMock());
+
+    expect(Redis).toHaveBeenLastCalledWith(
+      'redis://localhost:6379',
+      expect.objectContaining({ enableOfflineQueue: false }),
+    );
+  });
+
   it('does not block or reject when Redis is unreachable at startup', async () => {
     mockClient.connect.mockRejectedValue(new Error('ECONNREFUSED'));
 

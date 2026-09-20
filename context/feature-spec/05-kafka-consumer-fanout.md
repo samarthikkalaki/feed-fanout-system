@@ -26,6 +26,13 @@ core mechanic the whole system is built around.
 - Subscribes to topic: `post.created`
 - One consumer instance for MVP — no partition-based scaling concerns at
   this scope
+- The consumer runs on its **own kafkajs client with the default retry
+  config** — deliberately not the producer's `retries: 0` client (spec 04).
+  kafkajs's client-level retry also sets how long its built-in crash-restart
+  waits before restarting a consumer; zeroing it caused a ~300ms restart loop
+  (982 restarts in a 5-minute outage). Default retry gives growing delays.
+- A log line is emitted when the consumer rejoins its group after a crash
+  (not only on its first start), so recovery is visible in the app's own logs
 - Consumption mode (`eachBatch` vs `eachMessage`), fetch-size configuration,
   and backpressure handling are finalized in spec 09 — the per-message
   fan-out logic below applies to each message within whatever batch the

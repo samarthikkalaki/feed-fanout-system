@@ -35,12 +35,16 @@ No follower list in the event — the consumer looks up followers itself
 - `acks: 'all'` — wait for the event to be durably written to the topic
   before considering the publish successful, not just accepted by the
   leader broker
-- Client-level `retries: 0` — if the client cannot reach a broker at all
-  (connection-level failure), fail immediately rather than retrying the
-  connection internally for 10+ seconds. This is required so a Kafka
-  outage fails fast per the "publish failure" design decision below,
-  instead of silently blocking POST /posts for 20+ seconds while kafkajs
-  retries a dead connection under the hood.
+- Client-level `retries: 0`, on the **producer's own dedicated kafkajs
+  client** — if the client cannot reach a broker at all (connection-level
+  failure), fail immediately rather than retrying the connection internally
+  for 10+ seconds. This is required so a Kafka outage fails fast per the
+  "publish failure" design decision below, instead of silently blocking
+  POST /posts for 20+ seconds while kafkajs retries a dead connection under
+  the hood. It must not be shared with the consumer: the consumer runs on a
+  separate client with kafkajs's default retry (see spec 05), because the
+  same client-level setting also sets the consumer's crash-restart backoff,
+  and `retries: 0` collapses that to a ~300ms restart loop.
 - Producer-level `retries: 1` — the minimum value kafkajs requires when
   `idempotent: true` is set (an idempotent producer must be able to retry
   at least once by definition); this is a library constraint, not a
