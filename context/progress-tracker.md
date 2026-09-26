@@ -760,7 +760,132 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
 
 ### 07 - elasticsearch-search
 
-- **Status:** Not started
+- **Status:** Done
+- **What was built:**
+  - `ElasticsearchService` (infra) — `index()` replaced by
+    `indexDocument(index, id, document)` (the old one took no document id, so
+    it could not give the idempotent `postId` overwrite the spec requires; no
+    other caller existed); `search(index, query, size)` now takes the limit and
+    returns the typed response; new generic `createIndexIfNotExists(index,
+    mappings)` (tolerates losing a creation race). No query-building or
+    ranking logic in this module.
+  - `SearchService` (`search` module) — implements `OnModuleInit` and
+    subscribes to `post.created` via `KafkaService.subscribe` with the
+    separate group `search-indexer-consumer` (verified on the broker: it and
+    `feed-fanout-consumer` each show their own member). Per message:
+    `PostsService.findById(postId)` for `content`, then
+    `indexDocument('posts', postId, { postId, authorId, content, createdAt })`,
+    then logs `Indexed post {postId}`. Any failure (post lookup or
+    Elasticsearch) is caught and logged with `postId`, never thrown — no
+    DLQ/retry/backpressure (spec 09). `search(q, limit)` runs
+    `{ match: { content: q } }` and maps hits to the spec response shape in
+    Elasticsearch's order; any failure is logged and surfaced as
+    `InternalServerErrorException` (500).
+  - `SearchController` — `GET /search?q=&limit=` via new `SearchPostsDto`
+    (`q` required, trimmed so whitespace-only is empty; `limit` optional,
+    default 20, `@Min(1)`, `@Max(50)`) — 400 via `ValidationPipe`, per
+    code-standards.md's DTO rule rather than a manual check in the service.
+  - `SearchModule` now imports `KafkaModule`, `ElasticsearchModule`,
+    `PostsModule`.
+  - Tests: `search.service.spec.ts` (12 tests: group/topic wiring, document
+    shape with `postId` as id, redelivery -> same id, index created once and
+    retried after failure, lookup/ES failures swallowed and logged with
+    `postId`, search query/limit/ordering/empty/500 paths);
+    `elasticsearch.service.spec.ts` gained tests for the client options, the
+    new signatures, and `createIndexIfNotExists` — 92 tests passing across 11
+    files, `tsc --noEmit` and `oxlint` clean.
+- **Elasticsearch version fix (infra, applied and verified):**
+  `docker-compose.yml` had pinned Elasticsearch server `8.13.4` against
+  `package.json`'s `@elastic/elasticsearch ^9.5.1` client (installed
+  `9.5.1` exactly). A 9.x client sends `compatible-with=9` media-type
+  headers, which an 8.x server rejects with `media_type_header_exception`
+  on every request that has a body (create-index, index, search) — spec 01
+  only ever called `ping()` (a body-less HEAD), so it passed there and the
+  mismatch stayed hidden until this spec's live verification; the mocked
+  unit tests can't see it either. Fixed by bumping the compose image to
+  `docker.elastic.co/elasticsearch/elasticsearch:9.5.1` — matched to the
+  exact installed client version rather than floating to a newer 9.x patch
+  (9.5.3 was also available), same precision as the existing `8.13.4` pin;
+  confirmed the tag exists via a real `docker pull` before writing it into
+  the compose file, per ai-workflow-rules.md (don't assume a version
+  exists). One flagged deviation from the human's literal instruction:
+  asked to run `docker compose down -v && docker compose up -d`, but `-v`
+  removes every named volume in the compose file, and `postgres-data` is
+  the only one — Elasticsearch has no volume mount, so its data is already
+  ephemeral on any recreate regardless of `-v`. That meant `-v` bought
+  nothing for the actual goal (a clean ES on the new image) but would have
+  dropped all Postgres data accumulated across specs 01-06's live
+  verification (users/follows/posts). Flagged to the human before running
+  anything destructive; approved path was a scoped reset instead
+  (`docker compose stop elasticsearch && rm -f elasticsearch && up -d
+  elasticsearch`) — new container came up as `9.5.1`, empty, Postgres
+  untouched. Re-ran the real `ElasticsearchService` client (no header
+  override) against it: create-index, index, and search with a match query
+  all succeeded.
+- **Verified live end-to-end, against the running stack (after the version
+  fix above):**
+  - `GET /search` with no `q`, empty `q`, whitespace `q`, `limit=51`,
+    `limit=0` -> 400 each.
+  - With Elasticsearch stopped: `POST /posts` -> 201 in 22ms, the
+    follower's Redis feed still received the post (spec 05 unaffected),
+    `GET /search` -> 500 in 8ms. Elasticsearch restarted afterwards.
+  - **Post becomes searchable:** created a post with distinctive content
+    ("the quokka242776468 jumped over the lazy dog"); ~3s later
+    `GET /search?q=quokka242776468` returned it.
+  - **Full post data in the result:** the returned object's `postId`,
+    `authorId`, `content`, `createdAt` matched the created post exactly
+    (`GET /posts/:id`-equivalent data, not a partial projection).
+  - **Idempotent redelivery, no duplicate:** rather than an offset reset
+    (which needs the consumer group to have no active members, i.e.
+    killing the app), redelivery was simulated the same way spec 05's
+    verification did it — manually republishing the identical
+    `post.created` message (same `postId`/`authorId`/`createdAt`) via
+    `kafka-console-producer`. Confirmed directly against the Elasticsearch
+    document: `_version` went from `1` to `2` (proving the message was
+    actually reprocessed, not skipped) while `_cat/count/posts` stayed at
+    `1` throughout — one document, overwritten, not duplicated.
+- **Deviations from spec:** None that change scope. Assumptions and one
+  correction, flagged rather than picked silently:
+  1. **Fail-fast premise was wrong for `index()`/`search()`.** The brief
+     assumed spec 01's Elasticsearch hardening already covered these calls.
+     It did not — that fix only made the startup *ping* non-blocking. With
+     the client's defaults (30s request timeout, 3 retries) measured against
+     the installed 9.5.1: ~6.2s (`index`) / ~7.8s (`search`) to fail with
+     nothing listening, and a hung server would multiply 30s by the retries.
+     `ElasticsearchService` now constructs the client with
+     `requestTimeout: 5000, maxRetries: 0` (named constants): nothing
+     listening fails in 0-9ms, a hung server in ~5.5s (both measured). The
+     values are my choice, not the spec's — adjust if a different bound is
+     wanted. A test pins the options, since the mocked client can't exercise
+     real timeouts.
+  2. **Who creates the `posts` index.** The spec fixes the index shape
+     (`postId`/`authorId` keyword, `content` text, `createdAt` date) but not
+     who creates it; leaving it to dynamic mapping would make `postId`/
+     `authorId` analyzed text. `SearchService` owns the mapping and calls
+     `createIndexIfNotExists` lazily before the first index/search call
+     (memoized on success, retried on failure) — lazy so Elasticsearch being
+     down at boot blocks nothing.
+  3. **Consumer lives in `SearchService`**, as the spec words it ("SearchService
+     subscribes..."), rather than a separate `search-consumer.ts` like spec
+     05's `FanoutConsumer`. Easy to split out later if wanted.
+  4. **Document fields:** `authorId` and `createdAt` come from the event and
+     `content` from the fetched post, following the spec's step order
+     literally (the values are identical to the Postgres row).
+  5. **Empty-`q` validation** is done by the DTO (`class-validator` ->
+     `BadRequestException` 400) rather than an `if` in the service, per
+     code-standards.md; same observable result as the spec's step 1.
+  6. `limit` gets `@Min(1)` on top of the spec's default/max, mirroring the
+     same call made for `GET /feed` in spec 06.
+- **Notes:** During verification, several stray `nest start --watch`
+  processes from earlier sessions were found running (one serving port 3000,
+  auto-reloaded on the code changes above); left untouched. Kafka was not
+  running at the start of this session and was started with
+  `docker compose up -d kafka`. Posts created before this spec ran (and the
+  one created during the Elasticsearch-down test, and during the version-fix
+  verification, all pre-dating the `posts` index recreation) are not in the
+  index — no backfill, per the spec's out-of-scope note. Elasticsearch is
+  now on `9.5.1` (was `8.13.4`); if a future spec needs a specific ES feature,
+  check against 9.5.1's behavior, not 8.x's.
 
 ### 08 - rate-limiter
 
