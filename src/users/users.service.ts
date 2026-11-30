@@ -36,4 +36,17 @@ export class UsersService {
     }
     return user;
   }
+
+  // Of the given user ids, returns those whose denormalized followerCount is
+  // at least `minFollowers` — one query, no per-user lookups.
+  async findIdsWithMinFollowers(ids: string[], minFollowers: number): Promise<string[]> {
+    if (ids.length === 0) {
+      return [];
+    }
+    const users = await this.prisma.user.findMany({
+      where: { id: { in: ids }, followerCount: { gte: minFollowers } },
+      select: { id: true },
+    });
+    return users.map((user) => user.id);
+  }
 }

@@ -122,6 +122,18 @@ describe('RedisService', () => {
     expect(mockClient.zrevrange).toHaveBeenCalledWith('feed:user-1', '0', '19');
   });
 
+  it('zRevRangeWithScores requests WITHSCORES and pairs the flat reply into member/score entries', async () => {
+    mockClient.zrevrange.mockResolvedValue(['post-2', '200', 'post-1', '100']);
+
+    const service = new RedisService(createConfigMock());
+
+    await expect(service.zRevRangeWithScores('celebrity_posts:user-1', 0, 4)).resolves.toEqual([
+      { member: 'post-2', score: 200 },
+      { member: 'post-1', score: 100 },
+    ]);
+    expect(mockClient.zrevrange).toHaveBeenCalledWith('celebrity_posts:user-1', '0', '4', 'WITHSCORES');
+  });
+
   it('delegates incr, expire, and ttl to the underlying client', async () => {
     mockClient.incr.mockResolvedValue(1);
     mockClient.expire.mockResolvedValue(1);

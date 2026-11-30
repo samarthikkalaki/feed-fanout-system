@@ -59,6 +59,22 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     return this.client.zrevrange(key, String(start), String(stop));
   }
 
+  // Same as zRevRange, but each member comes back with its score — for callers
+  // that need to merge several sorted sets by score themselves.
+  async zRevRangeWithScores(
+    key: string,
+    start: number,
+    stop: number,
+  ): Promise<Array<{ member: string; score: number }>> {
+    // ioredis returns WITHSCORES results flat: [member1, score1, member2, score2, ...]
+    const flat = await this.client.zrevrange(key, String(start), String(stop), 'WITHSCORES');
+    const entries: Array<{ member: string; score: number }> = [];
+    for (let i = 0; i < flat.length; i += 2) {
+      entries.push({ member: flat[i], score: Number(flat[i + 1]) });
+    }
+    return entries;
+  }
+
   async incr(key: string): Promise<number> {
     return this.client.incr(key);
   }

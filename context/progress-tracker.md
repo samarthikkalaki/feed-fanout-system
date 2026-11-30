@@ -991,7 +991,86 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
 
 ### 09 - celebrity-threshold-and-resilience
 
-- **Status:** Not started
+- **Status:** In progress — implemented in four separately committed parts
+  (1: celebrity threshold + read-time merge; 2: shared retry/DLQ/idempotency
+  handler; 3: `eachBatch` + concurrency cap + lag monitoring; 4: atomic
+  rate-limiter window). One entry per part below, matching the commit
+  history. `architecture-context.md`'s Redis key list and Kafka topics are
+  updated once, in Part 4's commit.
+- **Decisions approved before implementation** (proposed in the plan,
+  approved by the human): per-celebrity read size is `offset + limit`
+  rather than the spec's example "top 5"; the idempotency check fails open
+  when Redis is down; a failed DLQ publish leaves the offset uncommitted so
+  the message is redelivered; the concurrency cap applies to the writes
+  within one message, with messages in a batch processed in order.
+
+#### Part 1 — celebrity threshold + read-time merge
+
+- **Status:** Done
+- **What was built:**
+  - `src/feed/celebrity-threshold.ts` (new): reads and validates
+    `CELEBRITY_FOLLOWER_THRESHOLD` (positive integer via `getOrThrow`,
+    refuses to boot otherwise — same pattern as spec 08's config) and
+    builds the `celebrity_posts:{authorId}` key. Shared by the write and
+    read sides so they always agree on who is a celebrity.
+  - `FanoutConsumer`: loads the author via `UsersService.findById` first.
+    `followerCount >= threshold` → one `zAdd` to `celebrity_posts:{authorId}`
+    (score = post timestamp), no per-follower fan-out, logged as `Stored
+    post {postId} in celebrity_posts:{authorId}; skipped per-follower
+    fan-out (author has {n} followers, threshold {t})`. Below the threshold,
+    spec 05's fan-out is unchanged. Errors are still logged and dropped
+    (author lookup, celebrity write) — Part 2 replaces this with retry/DLQ.
+  - `FeedService.getFeed`: after the user check, loads the user's followees
+    (`FollowsService.getFollowingIds`, already existed from spec 02) and
+    filters them to celebrities with the new
+    `UsersService.findIdsWithMinFollowers(ids, threshold)` (one `findMany`).
+    No celebrity followees → the spec 06 path, byte-for-byte (`zRevRange`
+    over the requested window). Otherwise it reads the top `offset + limit`
+    of `feed:{userId}` and of each `celebrity_posts:{authorId}` with the new
+    `RedisService.zRevRangeWithScores`, merges by score newest-first,
+    dedupes by postId, then applies `offset`/`limit` to the merged list.
+    Hydration and the response shape are unchanged.
+  - `.env.example`: `CELEBRITY_FOLLOWER_THRESHOLD=10000`.
+  - Tests: `fanout-consumer.spec.ts` (+8: at-threshold → celebrity set
+    only, one-below → normal fan-out, celebrity write failure swallowed,
+    author lookup failure swallowed, 4 invalid-threshold cases),
+    `feed.service.spec.ts` (+6: threshold filter, interleaved merge order,
+    `offset + limit` read window and paging of the merged list, dedupe,
+    celebrity read failure → 500, followee-lookup error propagates
+    untouched), `users.service.spec.ts` (+2), `redis.service.spec.ts` (+1)
+    — 126 tests passing (was 109), `tsc --noEmit`, `oxlint` and
+    `nest build` clean.
+- **Verified live** (built app on port 3001 with
+  `CELEBRITY_FOLLOWER_THRESHOLD=3` inline, `.env` not touched): a celebrity
+  with 3 followers and a normal author, both followed by one reader, two
+  posts each, interleaved. The celebrity's posts were only in
+  `celebrity_posts:{id}` (a celebrity-only follower had no `feed:` key at
+  all) and the consumer logged the skip line; the normal author's posts
+  were fanned out (`1/1 followers`). `GET /feed` for the reader returned
+  `c2 n2 c1 n1`; `limit=2&offset=1` → `n2 c1`; `offset=3` → `n1`; the
+  celebrity-only follower got `c2 c1`; a user following nobody got `[]`.
+  With Redis stopped, `GET /feed` returned 500 in ~3ms on both the merge
+  path and the plain path; after Redis restarted (no app restart) the
+  merged feed came back correctly.
+- **Deviations from spec:** None in scope. Interpretations, flagged in the
+  plan and approved:
+  1. **Per-celebrity read size** is `offset + limit`, not a fixed "top 5":
+     a fixed 5 would cap a celebrity-only follower's whole feed at 5 posts
+     and break paging. Cost grows with `offset`, which has no maximum in
+     `GetFeedDto` — flagged, not fixed.
+  2. **New `UsersService.findIdsWithMinFollowers`**: the spec says to filter
+     "via `UsersService`", which only had `findById`.
+  3. **New `RedisService.zRevRangeWithScores`**: merging by timestamp needs
+     the scores; `zRevRange` returns ids only.
+  4. A celebrity-set read failure is a 500, same as spec 06's feed read
+     failure — no partial feed.
+- **Notes:** Neither `celebrity_posts:*` nor `feed:*` is trimmed; trimming
+  would be new scope. With Postgres down, the followee/celebrity lookups
+  surface as 503 via the existing `PrismaExceptionFilter`; inside the
+  consumer that filter doesn't apply (HTTP only), so those errors reach the
+  consumer's own catch. **Action needed from the human:** add
+  `CELEBRITY_FOLLOWER_THRESHOLD` to your local `.env` — it is read with
+  `getOrThrow`, so the app won't boot without it.
 
 ## Deferred decisions log
 

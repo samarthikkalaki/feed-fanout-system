@@ -9,6 +9,7 @@ function createPrismaMock() {
     user: {
       create: vi.fn(),
       findUnique: vi.fn(),
+      findMany: vi.fn(),
     },
   } as unknown as PrismaService;
 }
@@ -62,6 +63,24 @@ describe('UsersService', () => {
       vi.mocked(prisma.user.findUnique).mockResolvedValue(null);
 
       await expect(service.findById('missing')).rejects.toBeInstanceOf(NotFoundException);
+    });
+  });
+
+  describe('findIdsWithMinFollowers', () => {
+    it('queries only the given ids at or above the follower threshold, in one query', async () => {
+      vi.mocked(prisma.user.findMany).mockResolvedValue([{ id: 'celeb-1' }] as User[]);
+
+      await expect(service.findIdsWithMinFollowers(['celeb-1', 'normal-1'], 100)).resolves.toEqual(['celeb-1']);
+      expect(prisma.user.findMany).toHaveBeenCalledTimes(1);
+      expect(prisma.user.findMany).toHaveBeenCalledWith({
+        where: { id: { in: ['celeb-1', 'normal-1'] }, followerCount: { gte: 100 } },
+        select: { id: true },
+      });
+    });
+
+    it('returns [] without querying when given no ids', async () => {
+      await expect(service.findIdsWithMinFollowers([], 100)).resolves.toEqual([]);
+      expect(prisma.user.findMany).not.toHaveBeenCalled();
     });
   });
 });
