@@ -889,7 +889,105 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
 
 ### 08 - rate-limiter
 
-- **Status:** Not started
+- **Status:** Done
+- **What was built:**
+  - `RateLimitGuard` (`src/common/rate-limiter/rate-limit.guard.ts`) — a
+    NestJS Guard applied only to `POST /posts` via `@UseGuards` on
+    `PostsController.createPost`. `PostsService` and the controller's logic
+    are untouched. It uses a fixed-window counter on `ratelimit:posts:{userId}`:
+    `INCR`, then `EXPIRE` (window length) when the count is 1. A count above
+    the limit throws `HttpException` 429 with the message `Rate limit
+    exceeded: at most {max} posts per {window} seconds. Try again in {ttl}
+    seconds.` and logs `Rate limit hit for user {userId}; retry in {ttl}s`
+    as a warning. Any `RedisService` error while checking fails open: the
+    request goes through and `Rate limit check failed for user {userId};
+    allowing request through` is logged as a warning.
+  - `RedisService` gained three thin generic wrappers, `incr`, `expire` and
+    `ttl`. There is no rate-limit logic in the infra module. The guard never
+    touches an ioredis client directly.
+  - Config: `RATE_LIMIT_POSTS_MAX` (5) and `RATE_LIMIT_POSTS_WINDOW_SECONDS`
+    (60) are added to `.env.example` and read via `ConfigService.getOrThrow`,
+    the same pattern as every other config value. Anything other than a
+    positive integer throws at boot.
+  - `PostsModule` now imports `RedisModule`. Nest instantiates guards
+    applied with `@UseGuards` inside the controller's module, so
+    `RedisService` has to be resolvable there. `PostsService` still never
+    uses Redis.
+  - Tests: `rate-limit.guard.spec.ts` has 16 tests: first request sets the
+    expiry, requests up to the limit are allowed without re-expiring, 429
+    with the TTL in the message (and no `EXPIRE` on the rejection path),
+    TTL `-2` reports at least 1s, fail-open (with the warning) on an `INCR`
+    failure and on a `TTL` failure, the limit-hit warning, a
+    missing/non-string `authorId` skips Redis, configured values are
+    respected, invalid config is refused. `redis.service.spec.ts` gained an
+    `incr`/`expire`/`ttl` delegation test. 109 tests pass across 12 files.
+    `tsc --noEmit`, `oxlint` and `nest build` are all clean.
+- **Verified live** against the running stack (app started with inline env
+  vars, `.env` not touched), using `RATE_LIMIT_POSTS_MAX=5` and
+  `RATE_LIMIT_POSTS_WINDOW_SECONDS=10`. The window was shortened only so the
+  expiry check didn't take a minute; the defaults are unchanged.
+  - A fresh user got 5 × `POST /posts` → 201, then requests 6 and 7 → 429
+    (`...Try again in 10 seconds.`). Postgres held exactly 5 posts for that
+    user, and the log showed exactly 5 `Indexed post` lines, so no post or
+    `post.created` event was created for the rejected requests. Two `Rate
+    limit hit` warnings were logged.
+  - After the Redis key expired, the same user's next post → 201.
+  - With the Redis container stopped, `POST /posts` → 201 in 8ms and the
+    fail-open warning was logged. After Redis restarted (no app restart),
+    the next post → 201 and the counter started again at 1.
+  - Re-verified after removing the orphaned-key re-arm (see the review fix
+    below), on port 3001: 5 × 201, then 429 × 2 (`...Try again in 10
+    seconds.`), exactly 5 posts in Postgres. After the window expired → 201.
+    Redis stopped → 201 in 8ms with the fail-open warning and the underlying
+    `Stream isn't writeable and enableOfflineQueue options is false` error
+    logged. Redis restarted → 201. The counter read 2 afterwards, not 1:
+    the key from the "after window" post survived the Redis restart (Redis
+    saves a snapshot on a clean stop), with its TTL still running.
+- **Deviations from spec:** None in scope. These interpretations are flagged
+  so they weren't chosen silently:
+  1. **`userId` is read from `authorId`.** The spec says "extract `userId`
+     from the request body", but `CreatePostDto` has no `userId`. The
+     posting user is `authorId`, so that field is used.
+  2. **Guards run before `ValidationPipe`**, so the guard sees an
+     unvalidated body. When `authorId` is missing or not a non-empty
+     string, the request passes the guard without touching Redis and
+     `ValidationPipe` then returns its normal 400. A well-formed but
+     non-existent `authorId` is still counted (it then 404s in
+     `PostsService`).
+  3. **Added `RedisService.ttl`.** The spec lists only `INCR`/`EXPIRE`, but
+     the 429 message has to include the time left in the window, which
+     needs `TTL`. `TTL` is only called on the rejection path.
+  4. **Fail-open covers every Redis call in the check**, including `TTL`
+     after the count is already over the limit. "Redis failure while
+     checking the limit" was read as the whole check.
+  5. **No `Retry-After` HTTP header.** The spec asks for retry-after context
+     in the message, so it is only in the message body.
+  6. **Guard placement:** `src/common/rate-limiter/` (the scaffolded
+     folder), not `src/common/guards/`. Its `.gitkeep` was removed now that
+     the folder has real files.
+
+  All of the above were approved by the human on review.
+- **Review fix:** the first version re-ran `EXPIRE` when a rejected request
+  found a key with no TTL, as a guard against the orphaned-key lockout
+  described below. The human asked for it to be removed. It only covered
+  the rejection path (a user whose `EXPIRE` failed but who never went over
+  the limit again would still keep a key with no TTL), and it gave the
+  guard a second job. The guard is now a literal fixed-window counter,
+  exactly per the spec's algorithm section. Its test was removed, and the
+  429 test now also asserts that `EXPIRE` is not called when rejecting.
+- **Known limitation (accepted, not fixed):** `INCR` and `EXPIRE` are two
+  separate commands, not one atomic step. If `EXPIRE` fails after a
+  window's first `INCR` (e.g. Redis drops between the two calls), that
+  user's key never expires. Their counter then keeps climbing forever, and
+  once it passes the limit they are locked out of posting until someone
+  deletes the key by hand. This is rare, and it is accepted for this spec.
+  The real fix is an atomic `INCR`+`EXPIRE` (e.g. a Lua script), which is a
+  resilience concern in the style of spec 09, not part of spec 08.
+  Side effect: for such a key, `TTL` returns `-1` and the 429 message says
+  "Try again in 1 seconds", which is inaccurate.
+- **Notes:** **Action needed from the human:** add `RATE_LIMIT_POSTS_MAX`
+  and `RATE_LIMIT_POSTS_WINDOW_SECONDS` to your local `.env`. They are read
+  with `getOrThrow`, so the app will refuse to boot without them.
 
 ### 09 - celebrity-threshold-and-resilience
 

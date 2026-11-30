@@ -8,6 +8,9 @@ type MockRedisClient = EventEmitter & {
   zadd: ReturnType<typeof vi.fn>;
   zrange: ReturnType<typeof vi.fn>;
   zrevrange: ReturnType<typeof vi.fn>;
+  incr: ReturnType<typeof vi.fn>;
+  expire: ReturnType<typeof vi.fn>;
+  ttl: ReturnType<typeof vi.fn>;
 };
 
 function createMockClient(): MockRedisClient {
@@ -17,6 +20,9 @@ function createMockClient(): MockRedisClient {
   emitter.zadd = vi.fn();
   emitter.zrange = vi.fn();
   emitter.zrevrange = vi.fn();
+  emitter.incr = vi.fn();
+  emitter.expire = vi.fn();
+  emitter.ttl = vi.fn();
   return emitter;
 }
 
@@ -114,5 +120,22 @@ describe('RedisService', () => {
 
     await expect(service.zRevRange('feed:user-1', 0, 19)).resolves.toEqual(['post-2', 'post-1']);
     expect(mockClient.zrevrange).toHaveBeenCalledWith('feed:user-1', '0', '19');
+  });
+
+  it('delegates incr, expire, and ttl to the underlying client', async () => {
+    mockClient.incr.mockResolvedValue(1);
+    mockClient.expire.mockResolvedValue(1);
+    mockClient.ttl.mockResolvedValue(42);
+
+    const service = new RedisService(createConfigMock());
+
+    await expect(service.incr('ratelimit:posts:user-1')).resolves.toBe(1);
+    expect(mockClient.incr).toHaveBeenCalledWith('ratelimit:posts:user-1');
+
+    await expect(service.expire('ratelimit:posts:user-1', 60)).resolves.toBe(1);
+    expect(mockClient.expire).toHaveBeenCalledWith('ratelimit:posts:user-1', 60);
+
+    await expect(service.ttl('ratelimit:posts:user-1')).resolves.toBe(42);
+    expect(mockClient.ttl).toHaveBeenCalledWith('ratelimit:posts:user-1');
   });
 });
