@@ -131,6 +131,36 @@ idempotency logic is written once, not duplicated per consumer.
 
 ---
 
+## Part 4 — Atomic rate-limiter window (carried over from spec 08)
+
+### Problem
+
+Spec 08's `RateLimitGuard` runs `INCR` and `EXPIRE` as two separate Redis
+commands. If `EXPIRE` fails after the first `INCR` of a window, the key
+never expires, and once the count passes the limit that user is locked
+out of posting permanently. Spec 08 accepted this as a known limitation.
+
+### Fix
+
+- Replace the separate `INCR` + conditional `EXPIRE` with one atomic
+  operation: a small Lua script (via `EVAL`) that increments the key and
+  sets the expiry when the count is 1, in a single round trip.
+- The script is exposed as one generic method on `RedisService` (e.g.
+  `incrWithExpiry(key, windowSeconds)`). It holds no rate-limit logic of
+  its own, per the infrastructure-module rule in code-standards.md.
+- `RateLimitGuard` calls that method instead of `incr` + `expire`. The
+  algorithm stays a fixed-window counter, and fail-open behavior is
+  unchanged.
+- Remove the `incr` and `expire` wrappers from `RedisService` if nothing
+  else uses them after this change.
+
+### Out of scope
+
+- Changing the algorithm (sliding window, token bucket)
+- Adding a `Retry-After` header
+
+---
+
 ## Config additions (update `.env.example` in `01-setup.md`)
 
 - `CELEBRITY_FOLLOWER_THRESHOLD`
@@ -152,3 +182,6 @@ idempotency logic is written once, not duplicated per consumer.
 - Re-delivering an already-processed message (same `postId`, same
   consumer) is skipped due to the idempotency key, with a log line
   indicating it was skipped rather than reprocessed
+- `RateLimitGuard` uses a single atomic increment-with-expiry call; a key
+  created by the guard always has a TTL, verifiable via `TTL
+ratelimit:posts:{authorId}` in redis-cli right after a first post
