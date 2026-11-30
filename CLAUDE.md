@@ -14,7 +14,7 @@ are in `context/project-overview.md` — read it before doing anything else.
 2. `context/architecture-context.md`
 3. `context/code-standards.md`
 4. `context/ai-workflow-rules.md`
-5. The specific feature spec in `feature-specs/` for whatever is being built
+5. The specific feature spec in `feature-spec/` for whatever is being built
 
 Do not infer scope, architecture, or conventions from this file alone — it
 is a pointer, not a substitute for the files above.
@@ -33,7 +33,7 @@ is a pointer, not a substitute for the files above.
 
 - `context/` — durable project-level decisions (architecture, conventions,
   workflow rules, progress tracking)
-- `feature-specs/` — one file per implementation unit, numbered in build
+- `feature-spec/` — one file per implementation unit, numbered in build
   order; each maps to a locked scope, not to be expanded without flagging it
 - `context/progress-tracker.md` — current build status; check this to see
   what's already done before assuming a feature doesn't exist yet
