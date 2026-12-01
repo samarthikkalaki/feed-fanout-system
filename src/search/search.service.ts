@@ -1,6 +1,7 @@
 import { Injectable, InternalServerErrorException, Logger, OnModuleInit } from '@nestjs/common';
 import { ElasticsearchService } from '../elasticsearch/elasticsearch.service.js';
 import { KafkaService } from '../kafka/kafka.service.js';
+import { ResilientProcessor } from '../kafka/resilient-processor.js';
 import { PostsService } from '../posts/posts.service.js';
 
 const POST_CREATED_TOPIC = 'post.created';
@@ -8,6 +9,10 @@ const POST_CREATED_TOPIC = 'post.created';
 // the two consumers read the same topic independently, so Elasticsearch being
 // slow or down never holds back Redis fan-out, and vice versa.
 const SEARCH_INDEXER_CONSUMER_GROUP = 'search-indexer-consumer';
+// Spec 09 Part 2: name used in the idempotency key (processed:search-indexer:{postId})
+// and this consumer's own DLQ topic, separate from fan-out's.
+const SEARCH_INDEXER_CONSUMER_NAME = 'search-indexer';
+const SEARCH_INDEXER_DLQ_TOPIC = 'post.created.search.dlq';
 
 const POSTS_INDEX = 'posts';
 const POSTS_INDEX_MAPPINGS = {
@@ -39,38 +44,39 @@ export class SearchService implements OnModuleInit {
 
   constructor(
     private readonly kafka: KafkaService,
+    private readonly resilience: ResilientProcessor,
     private readonly elasticsearch: ElasticsearchService,
     private readonly posts: PostsService,
   ) {}
 
   async onModuleInit(): Promise<void> {
-    await this.kafka.subscribe<PostCreatedEvent>(SEARCH_INDEXER_CONSUMER_GROUP, POST_CREATED_TOPIC, (event) =>
-      this.handlePostCreated(event),
+    await this.kafka.subscribe(SEARCH_INDEXER_CONSUMER_GROUP, POST_CREATED_TOPIC, (message) =>
+      this.resilience.processWithResilience<PostCreatedEvent>(message, (event) => this.handlePostCreated(event), {
+        consumerName: SEARCH_INDEXER_CONSUMER_NAME,
+        dlqTopic: SEARCH_INDEXER_DLQ_TOPIC,
+        idempotencyId: (event) => event.postId,
+      }),
     );
   }
 
+  // Throws on any failure (post lookup or Elasticsearch): ResilientProcessor
+  // logs it with the postId, retries, then dead-letters it.
   private async handlePostCreated(event: PostCreatedEvent): Promise<void> {
     const { postId, authorId, createdAt } = event;
 
-    try {
-      // The event carries no content (minimal contract, per
-      // architecture-context.md), so the full post is fetched before indexing.
-      const post = await this.posts.findById(postId);
-      await this.ensurePostsIndex();
-      // postId is the document id, so a redelivered event overwrites the same
-      // document instead of creating a duplicate.
-      await this.elasticsearch.indexDocument(POSTS_INDEX, postId, {
-        postId,
-        authorId,
-        content: post.content,
-        createdAt,
-      });
-      this.logger.log(`Indexed post ${postId}`);
-    } catch (error) {
-      // Log-only for now: dropping the message here is the placeholder that
-      // spec 09's DLQ/retry replaces for both consumers.
-      this.logger.error(`Failed to index post ${postId}`, error);
-    }
+    // The event carries no content (minimal contract, per
+    // architecture-context.md), so the full post is fetched before indexing.
+    const post = await this.posts.findById(postId);
+    await this.ensurePostsIndex();
+    // postId is the document id, so a redelivered event overwrites the same
+    // document instead of creating a duplicate.
+    await this.elasticsearch.indexDocument(POSTS_INDEX, postId, {
+      postId,
+      authorId,
+      content: post.content,
+      createdAt,
+    });
+    this.logger.log(`Indexed post ${postId}`);
   }
 
   async search(q: string, limit: number): Promise<SearchResult[]> {

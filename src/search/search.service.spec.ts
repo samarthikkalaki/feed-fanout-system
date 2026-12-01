@@ -1,7 +1,8 @@
 import { InternalServerErrorException, NotFoundException } from '@nestjs/common';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ElasticsearchService } from '../elasticsearch/elasticsearch.service.js';
-import { KafkaService } from '../kafka/kafka.service.js';
+import { ConsumedMessage, KafkaService } from '../kafka/kafka.service.js';
+import { ResilienceOptions, ResilientProcessor } from '../kafka/resilient-processor.js';
 import { PostsService } from '../posts/posts.service.js';
 import { SearchService } from './search.service.js';
 
@@ -13,6 +14,17 @@ type PostCreatedEvent = {
 
 function createKafkaMock() {
   return { subscribe: vi.fn() } as unknown as KafkaService;
+}
+
+// Stands in for the real ResilientProcessor (tested on its own): parses the
+// message and runs the handler once, letting its errors through.
+function createResilienceMock() {
+  return {
+    processWithResilience: vi.fn(
+      async (message: ConsumedMessage, handlerFn: (payload: PostCreatedEvent) => Promise<void>) =>
+        handlerFn(JSON.parse(message.value!) as PostCreatedEvent),
+    ),
+  } as unknown as ResilientProcessor;
 }
 
 function createElasticsearchMock() {
@@ -35,22 +47,25 @@ const event: PostCreatedEvent = {
 
 describe('SearchService', () => {
   let kafka: ReturnType<typeof createKafkaMock>;
+  let resilience: ReturnType<typeof createResilienceMock>;
   let elasticsearch: ReturnType<typeof createElasticsearchMock>;
   let posts: ReturnType<typeof createPostsMock>;
   let service: SearchService;
 
-  // Runs the message handler exactly as KafkaService.subscribe would hand it over.
+  // Delivers an event the way KafkaService.subscribe would: as a raw message
+  // to the callback SearchService registered.
   async function deliver(payload: PostCreatedEvent): Promise<void> {
     await service.onModuleInit();
-    const handler = vi.mocked(kafka.subscribe).mock.calls[0][2];
-    await handler(payload);
+    const onMessage = vi.mocked(kafka.subscribe).mock.calls.at(-1)![2];
+    await onMessage({ topic: 'post.created', partition: 0, offset: '7', value: JSON.stringify(payload) });
   }
 
   beforeEach(() => {
     kafka = createKafkaMock();
+    resilience = createResilienceMock();
     elasticsearch = createElasticsearchMock();
     posts = createPostsMock();
-    service = new SearchService(kafka, elasticsearch, posts);
+    service = new SearchService(kafka, resilience, elasticsearch, posts);
     vi.mocked(posts.findById).mockResolvedValue({
       id: 'post-1',
       authorId: 'author-1',
@@ -64,6 +79,17 @@ describe('SearchService', () => {
       await service.onModuleInit();
 
       expect(kafka.subscribe).toHaveBeenCalledWith('search-indexer-consumer', 'post.created', expect.any(Function));
+    });
+
+    it('routes every message through processWithResilience as search-indexer, with its own DLQ and postId as the idempotency id', async () => {
+      await deliver(event);
+
+      expect(resilience.processWithResilience).toHaveBeenCalledTimes(1);
+      const options = vi.mocked(resilience.processWithResilience).mock
+        .calls[0][2] as ResilienceOptions<PostCreatedEvent>;
+      expect(options.consumerName).toBe('search-indexer');
+      expect(options.dlqTopic).toBe('post.created.search.dlq');
+      expect(options.idempotencyId(event)).toBe('post-1');
     });
 
     it('fetches the post and indexes it under its postId as the document id', async () => {
@@ -103,33 +129,28 @@ describe('SearchService', () => {
       });
     });
 
-    it('retries index creation on the next message if it failed', async () => {
+    it('retries index creation on the next attempt if it failed', async () => {
       vi.mocked(elasticsearch.createIndexIfNotExists).mockRejectedValueOnce(new Error('ECONNREFUSED'));
 
-      await deliver(event);
+      await expect(deliver(event)).rejects.toThrow('ECONNREFUSED');
       expect(elasticsearch.indexDocument).not.toHaveBeenCalled();
 
       await deliver(event);
       expect(elasticsearch.indexDocument).toHaveBeenCalledTimes(1);
     });
 
-    it('swallows and logs an Elasticsearch indexing failure, with the postId', async () => {
+    it('throws an Elasticsearch indexing failure, so the message is retried', async () => {
       vi.mocked(elasticsearch.indexDocument).mockRejectedValue(new Error('ECONNREFUSED'));
-      const errorSpy = vi.spyOn((service as unknown as { logger: { error: unknown } }).logger as never, 'error');
 
-      await expect(deliver(event)).resolves.toBeUndefined();
-
-      expect(errorSpy).toHaveBeenCalledWith('Failed to index post post-1', expect.any(Error));
+      await expect(deliver(event)).rejects.toThrow('ECONNREFUSED');
     });
 
-    it('swallows and logs a failed post lookup without indexing', async () => {
+    it('throws a failed post lookup without indexing', async () => {
       vi.mocked(posts.findById).mockRejectedValue(new NotFoundException('Post post-1 not found'));
-      const errorSpy = vi.spyOn((service as unknown as { logger: { error: unknown } }).logger as never, 'error');
 
-      await expect(deliver(event)).resolves.toBeUndefined();
+      await expect(deliver(event)).rejects.toBeInstanceOf(NotFoundException);
 
       expect(elasticsearch.indexDocument).not.toHaveBeenCalled();
-      expect(errorSpy).toHaveBeenCalledWith('Failed to index post post-1', expect.any(NotFoundException));
     });
   });
 

@@ -11,6 +11,8 @@ type MockRedisClient = EventEmitter & {
   incr: ReturnType<typeof vi.fn>;
   expire: ReturnType<typeof vi.fn>;
   ttl: ReturnType<typeof vi.fn>;
+  get: ReturnType<typeof vi.fn>;
+  set: ReturnType<typeof vi.fn>;
 };
 
 function createMockClient(): MockRedisClient {
@@ -23,6 +25,8 @@ function createMockClient(): MockRedisClient {
   emitter.incr = vi.fn();
   emitter.expire = vi.fn();
   emitter.ttl = vi.fn();
+  emitter.get = vi.fn();
+  emitter.set = vi.fn();
   return emitter;
 }
 
@@ -132,6 +136,19 @@ describe('RedisService', () => {
       { member: 'post-1', score: 100 },
     ]);
     expect(mockClient.zrevrange).toHaveBeenCalledWith('celebrity_posts:user-1', '0', '4', 'WITHSCORES');
+  });
+
+  it('delegates get, and setWithExpiry as SET ... EX', async () => {
+    mockClient.get.mockResolvedValue('1');
+    mockClient.set.mockResolvedValue('OK');
+
+    const service = new RedisService(createConfigMock());
+
+    await expect(service.get('processed:feed-fanout:post-1')).resolves.toBe('1');
+    expect(mockClient.get).toHaveBeenCalledWith('processed:feed-fanout:post-1');
+
+    await expect(service.setWithExpiry('processed:feed-fanout:post-1', '1', 86400)).resolves.toBeUndefined();
+    expect(mockClient.set).toHaveBeenCalledWith('processed:feed-fanout:post-1', '1', 'EX', 86400);
   });
 
   it('delegates incr, expire, and ttl to the underlying client', async () => {

@@ -1072,6 +1072,118 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
   `CELEBRITY_FOLLOWER_THRESHOLD` to your local `.env` — it is read with
   `getOrThrow`, so the app won't boot without it.
 
+#### Part 2 — shared retry / DLQ / idempotency handler
+
+- **Status:** Done
+- **What was built:**
+  - `src/kafka/resilient-processor.ts` (new): `ResilientProcessor`, exported
+    from `KafkaModule`, with
+    `processWithResilience(message, handlerFn, { consumerName, dlqTopic, idempotencyId })`.
+    Per message: parse → `GET processed:{consumerName}:{id}` (present →
+    skip, logged `Skipping {id}: already processed`) → up to 4 attempts
+    (backoff 500ms, 1s, 2s; each failure logged as a warning) → on success
+    `SET processed:{consumerName}:{id} 1 EX 86400`, only after the handler
+    succeeds. After the last retry fails, it publishes to the consumer's
+    DLQ topic a record with `originalPayload`, `errorMessage`, `failedAt`,
+    `retryCount`, `consumerName`, `sourceTopic`, `sourcePartition`,
+    `sourceOffset`, and sets no idempotency key, so a manual replay is
+    processed normally. It resolves so the offset is committed; if the DLQ
+    publish itself fails it rethrows, so the offset is not committed and
+    kafkajs redelivers the message.
+  - Idempotency check fails open: a Redis error on the `GET` logs a warning
+    and processes anyway; a Redis error on the post-success `SET` logs a
+    warning and still counts the message as done.
+  - DLQ publishing goes through the existing `KafkaService.publish()`,
+    which only uses the producer-side client (`retries: 0`). The consumer's
+    client is never used for it — no conflict with the spec 04/05 client
+    split.
+  - `KafkaModule` imports `RedisModule` (approved in the plan: an infra
+    module depending on another, as the spec places the handler in `kafka`).
+  - `KafkaService.subscribe` now hands each consumer a raw
+    `ConsumedMessage` (`topic`, `partition`, `offset`, `value` string or
+    `null`) instead of a parsed payload; parsing moved into the handler.
+  - `FanoutConsumer`: wired through `processWithResilience` as
+    `feed-fanout` → `post.created.dlq`. Failures now throw instead of being
+    logged and dropped: author lookup, follower lookup, the celebrity
+    `zAdd`, and an incomplete fan-out (every follower write is still
+    attempted and failures logged individually, then the message throws
+    `Fan-out of post {postId} incomplete: {n}/{total} writes failed` so the
+    whole message is retried — safe, since re-adding a sorted-set member
+    changes nothing).
+  - `SearchService`: wired as `search-indexer` → `post.created.search.dlq`.
+    Its catch-and-log is removed; lookup and Elasticsearch failures throw.
+  - `RedisService`: new generic `get` and `setWithExpiry` (`SET ... EX`).
+  - Tests: new `resilient-processor.spec.ts` (14: key checked before and
+    set after the handler with 24h TTL, skip + log, fail-open on `GET`,
+    `SET` failure doesn't fail the message, retry stops on success, exact
+    500/1000/2000ms backoff across 4 attempts, DLQ record shape, no key on
+    DLQ, DLQ publish failure rejects, 4 malformed-message cases);
+    `kafka.service.spec.ts` (raw forwarding, `null` value, handler error
+    propagates); `fanout-consumer.spec.ts` and `search.service.spec.ts`
+    (wiring/options, "swallows" tests became "throws" tests);
+    `redis.service.spec.ts` (+1) — 144 tests passing (was 126), `tsc
+    --noEmit`, `oxlint`, `nest build` clean.
+- **Verified live** (built app on port 3001, the human's watch instance
+  stopped first; exactly one member in each consumer group, checked on the
+  broker; `.env` not touched). All 7 checks passed:
+  1. A normal post: fanned out, and both `processed:feed-fanout:{id}` and
+     `processed:search-indexer:{id}` set with TTL 86396.
+  2. Republishing that exact message with `kafka-console-producer`: both
+     consumers logged `Skipping {id}: already processed`; the follower's
+     `ZCARD` stayed 1.
+  3. A `post.created` for a non-existent post/author: both consumers
+     logged attempts 1–3 with 500/1000/2000ms backoff, then `failed after 3
+     retries; routing to DLQ`; one record in each DLQ topic with
+     `retryCount: 3` and the not-found message; no idempotency key for
+     either consumer.
+  4. A non-JSON message: both consumers logged `Malformed message ...
+     invalid JSON` and published it to their DLQ with `retryCount: 0` and
+     the raw string as `originalPayload`, without retries.
+  5. A post created right afterwards was fanned out and indexed normally —
+     neither consumer was stuck.
+  6. Redis stopped, then a post: both consumers logged the fail-open
+     warning; fan-out failed 4 times and went to `post.created.dlq`; search
+     still indexed it and warned that it couldn't set its key. After Redis
+     restarted, the post was absent from the follower's feed and had no
+     fan-out key.
+  7. Republishing that DLQ record's `originalPayload` to `post.created`:
+     fanned out (`1/1 followers`), now in the follower's feed, fan-out key
+     set (TTL 86395). Search reindexed it too, since its key had never been
+     set during the outage — a harmless overwrite of the same document.
+  Not testable live: a failing DLQ publish (needs the producer down while
+  the consumer works) — covered by unit tests only.
+- **Deviations from spec:** None in scope. Approved by the human:
+  1. **Options-object signature** instead of the spec's
+     `processWithResilience(message, handlerFn, consumerName)`: the `kafka`
+     module can't know the id is `postId`, so callers pass
+     `idempotencyId`, plus their `dlqTopic`.
+  2. **Malformed messages** (invalid JSON, `null` value, non-object
+     payload, no `postId`) go straight to the DLQ with `retryCount: 0` —
+     retrying can't fix them, and the spec's retry rule is about processing
+     errors.
+  3. **Removed** the old `fanout-consumer.spec.ts` test "reprocessing sends
+     the same write twice": duplicate handling now belongs to the shared
+     handler and is tested there.
+- **Bug found and fixed (poison pill):** `KafkaService.subscribe` used to
+  `JSON.parse` each message inside kafkajs's `eachMessage`, before any
+  handler. A non-JSON message on `post.created` threw there, so its offset
+  was never committed: kafkajs retried it, crashed and restarted the
+  consumer, and redelivered the same message indefinitely, blocking every
+  message behind it. Parsing now happens inside `processWithResilience`,
+  and such a message goes to the DLQ (check 4 above).
+- **Known limitation (accepted for MVP):** during a prolonged Redis
+  outage, every fan-out message fails its 4 attempts within ~3.5s and goes
+  to `post.created.dlq` (check 6), so all of them need a manual replay once
+  Redis is back. This replaces the offline-queue replay spec 06 switched
+  off. Replay is not automated (spec 09 out of scope).
+- **Notes:** If a DLQ publish fails, kafkajs's own consumer retry re-runs
+  the whole handler (so the 4 attempts can repeat) before it crashes and
+  restarts the consumer from the last committed offset — the message is
+  redelivered, never lost. With Elasticsearch's 5s `requestTimeout` and
+  `maxRetries: 0` (spec 07), a hung Elasticsearch makes one search message
+  take up to ~23.5s (4 × 5s + 3.5s of backoff), under kafkajs's default
+  30s session timeout; Part 3 adds a heartbeat between messages.
+
 ## Deferred decisions log
 
 Tracks decisions explicitly deferred from a context file to a later feature

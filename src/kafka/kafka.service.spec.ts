@@ -192,7 +192,7 @@ describe('KafkaService', () => {
       expect(mockConsumer.run).toHaveBeenCalledTimes(1);
     });
 
-    it('forwards each parsed message to the handler', async () => {
+    it('forwards each message to the handler raw (unparsed), with its topic, partition and offset', async () => {
       const service = new KafkaService(createConfigMock());
       const onMessage = vi.fn();
 
@@ -200,9 +200,37 @@ describe('KafkaService', () => {
       await vi.advanceTimersByTimeAsync(0);
 
       const { eachMessage } = mockConsumer.run.mock.calls[0][0];
-      await eachMessage({ message: { value: Buffer.from(JSON.stringify({ postId: 'post-1' })) } });
+      await eachMessage({ topic: 'topic-1', partition: 0, message: { offset: '5', value: Buffer.from('{not json') } });
 
-      expect(onMessage).toHaveBeenCalledWith({ postId: 'post-1' });
+      // Not parsed here: a malformed value must reach the handler (and from
+      // there a DLQ), not throw inside kafkajs and crash the consumer.
+      expect(onMessage).toHaveBeenCalledWith({ topic: 'topic-1', partition: 0, offset: '5', value: '{not json' });
+    });
+
+    it('forwards a message with no value as null', async () => {
+      const service = new KafkaService(createConfigMock());
+      const onMessage = vi.fn();
+
+      await service.subscribe('group-1', 'topic-1', onMessage);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const { eachMessage } = mockConsumer.run.mock.calls[0][0];
+      await eachMessage({ topic: 'topic-1', partition: 0, message: { offset: '6', value: null } });
+
+      expect(onMessage).toHaveBeenCalledWith({ topic: 'topic-1', partition: 0, offset: '6', value: null });
+    });
+
+    it('lets a handler error propagate to kafkajs, so the offset is not committed', async () => {
+      const service = new KafkaService(createConfigMock());
+      const error = new Error('DLQ publish failed');
+
+      await service.subscribe('group-1', 'topic-1', vi.fn().mockRejectedValue(error));
+      await vi.advanceTimersByTimeAsync(0);
+
+      const { eachMessage } = mockConsumer.run.mock.calls[0][0];
+      await expect(
+        eachMessage({ topic: 'topic-1', partition: 0, message: { offset: '7', value: Buffer.from('{}') } }),
+      ).rejects.toBe(error);
     });
 
     it('keeps retrying until the consumer starts running, with no app restart', async () => {

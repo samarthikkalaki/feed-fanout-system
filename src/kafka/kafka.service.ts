@@ -68,6 +68,17 @@ export function kafkaLogCreator() {
   };
 }
 
+// One consumed message, as subscribe() hands it to the caller: the raw value
+// (not yet parsed — parsing is part of processing, so a malformed message can
+// be routed to a DLQ instead of crashing the consumer) plus where it came
+// from, for error context.
+export interface ConsumedMessage {
+  topic: string;
+  partition: number;
+  offset: string;
+  value: string | null;
+}
+
 @Injectable()
 export class KafkaService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(KafkaService.name);
@@ -173,16 +184,26 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
   }
 
   // Generic subscribe helper: connects a consumer, subscribes it to a topic,
-  // and forwards each parsed message to the caller's handler. Owns the
-  // connect/subscribe/run wiring only — what a topic's payload means and
-  // what to do with it is entirely up to the caller.
+  // and forwards each raw message to the caller's handler. Owns the
+  // connect/subscribe/run wiring only — parsing, what a topic's payload
+  // means, and what to do with it are entirely up to the caller (normally
+  // via ResilientProcessor.processWithResilience).
+  //
+  // If onMessage throws, the message's offset is not committed and kafkajs
+  // redelivers it (its own consumer retry, then crash-restart from the last
+  // committed offset). ResilientProcessor relies on this when it can't
+  // publish to a DLQ.
   //
   // Callers (e.g. FanoutConsumer.onModuleInit) await this, so — same
   // reasoning as the producer above — it must not block on Kafka actually
   // being reachable: it resolves once the consumer is registered for
   // shutdown and its connect/subscribe/run attempt has been scheduled in
   // the background, not once that attempt has succeeded.
-  async subscribe<T>(groupId: string, topic: string, onMessage: (payload: T) => Promise<void>): Promise<void> {
+  async subscribe(
+    groupId: string,
+    topic: string,
+    onMessage: (message: ConsumedMessage) => Promise<void>,
+  ): Promise<void> {
     const consumer = this.createConsumer(groupId);
     this.consumers.push(consumer);
     this.logRecoveryAfterCrash(consumer, groupId, topic);
@@ -208,21 +229,24 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  private async runConsumerWithRetry<T>(
+  private async runConsumerWithRetry(
     consumer: Consumer,
     groupId: string,
     topic: string,
-    onMessage: (payload: T) => Promise<void>,
+    onMessage: (message: ConsumedMessage) => Promise<void>,
   ): Promise<void> {
     while (!this.shuttingDown) {
       try {
         await consumer.connect();
         await consumer.subscribe({ topic, fromBeginning: false });
         await consumer.run({
-          eachMessage: async ({ message }) => {
-            if (!message.value) return;
-            const payload = JSON.parse(message.value.toString()) as T;
-            await onMessage(payload);
+          eachMessage: async ({ topic: messageTopic, partition, message }) => {
+            await onMessage({
+              topic: messageTopic,
+              partition,
+              offset: message.offset,
+              value: message.value ? message.value.toString() : null,
+            });
           },
         });
         this.logger.log(`Consumer ${groupId} subscribed to ${topic}`);
