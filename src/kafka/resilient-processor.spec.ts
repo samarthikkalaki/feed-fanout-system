@@ -146,6 +146,49 @@ describe('ResilientProcessor', () => {
     });
   });
 
+  describe('heartbeat between retries (spec 09 Part 3)', () => {
+    it('heartbeats before every retry attempt, after its backoff', async () => {
+      const heartbeat = vi.fn().mockResolvedValue(undefined);
+      handler.mockRejectedValue(new Error('boom'));
+      const promise = processor.processWithResilience(validMessage, handler, { ...options, heartbeat });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(heartbeat).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(heartbeat).toHaveBeenCalledTimes(1);
+      expect(handler).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(heartbeat).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(heartbeat).toHaveBeenCalledTimes(3);
+
+      await promise;
+      expect(heartbeat).toHaveBeenCalledTimes(3);
+    });
+
+    it('does not heartbeat when the first attempt succeeds (KafkaService heartbeats between messages)', async () => {
+      const heartbeat = vi.fn().mockResolvedValue(undefined);
+      const promise = processor.processWithResilience(validMessage, handler, { ...options, heartbeat });
+      await vi.runAllTimersAsync();
+      await promise;
+
+      expect(heartbeat).not.toHaveBeenCalled();
+    });
+
+    it('keeps retrying when a heartbeat fails, and warns', async () => {
+      const heartbeat = vi.fn().mockRejectedValue(new Error('The group is rebalancing'));
+      const warnSpy = vi.spyOn((processor as unknown as { logger: { warn: unknown } }).logger as never, 'warn');
+      handler.mockRejectedValueOnce(new Error('boom')).mockResolvedValueOnce(undefined);
+
+      const promise = processor.processWithResilience(validMessage, handler, { ...options, heartbeat });
+      await vi.runAllTimersAsync();
+      await expect(promise).resolves.toBeUndefined();
+
+      expect(handler).toHaveBeenCalledTimes(2);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Heartbeat while retrying post-1 failed'));
+    });
+  });
+
   describe('dead-letter queue', () => {
     it('after 3 failed retries, publishes the original payload and error context to the DLQ topic and resolves', async () => {
       handler.mockRejectedValue(new Error('redis down'));

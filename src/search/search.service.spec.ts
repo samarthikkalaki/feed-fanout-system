@@ -1,4 +1,5 @@
 import { InternalServerErrorException, NotFoundException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ElasticsearchService } from '../elasticsearch/elasticsearch.service.js';
 import { ConsumedMessage, KafkaService } from '../kafka/kafka.service.js';
@@ -57,7 +58,14 @@ describe('SearchService', () => {
   async function deliver(payload: PostCreatedEvent): Promise<void> {
     await service.onModuleInit();
     const onMessage = vi.mocked(kafka.subscribe).mock.calls.at(-1)![2];
-    await onMessage({ topic: 'post.created', partition: 0, offset: '7', value: JSON.stringify(payload) });
+    await onMessage(
+      { topic: 'post.created', partition: 0, offset: '7', value: JSON.stringify(payload) },
+      { heartbeat: vi.fn() },
+    );
+  }
+
+  function createConfigMock(concurrency = '10') {
+    return { getOrThrow: vi.fn().mockReturnValue(concurrency) } as unknown as ConfigService;
   }
 
   beforeEach(() => {
@@ -65,7 +73,7 @@ describe('SearchService', () => {
     resilience = createResilienceMock();
     elasticsearch = createElasticsearchMock();
     posts = createPostsMock();
-    service = new SearchService(kafka, resilience, elasticsearch, posts);
+    service = new SearchService(kafka, resilience, elasticsearch, posts, createConfigMock());
     vi.mocked(posts.findById).mockResolvedValue({
       id: 'post-1',
       authorId: 'author-1',
@@ -90,6 +98,24 @@ describe('SearchService', () => {
       expect(options.consumerName).toBe('search-indexer');
       expect(options.dlqTopic).toBe('post.created.search.dlq');
       expect(options.idempotencyId(event)).toBe('post-1');
+    });
+
+    it('passes the batch heartbeat through to processWithResilience', async () => {
+      await service.onModuleInit();
+      const onMessage = vi.mocked(kafka.subscribe).mock.calls[0][2];
+      const heartbeat = vi.fn();
+
+      await onMessage({ topic: 'post.created', partition: 0, offset: '7', value: JSON.stringify(event) }, { heartbeat });
+
+      const options = vi.mocked(resilience.processWithResilience).mock
+        .calls[0][2] as ResilienceOptions<PostCreatedEvent>;
+      expect(options.heartbeat).toBe(heartbeat);
+    });
+
+    it.each(['0', 'abc'])('refuses to construct with an invalid SEARCH_INDEXER_CONCURRENCY (%s)', (value) => {
+      expect(() => new SearchService(kafka, resilience, elasticsearch, posts, createConfigMock(value))).toThrow(
+        'SEARCH_INDEXER_CONCURRENCY must be a positive integer',
+      );
     });
 
     it('fetches the post and indexes it under its postId as the document id', async () => {

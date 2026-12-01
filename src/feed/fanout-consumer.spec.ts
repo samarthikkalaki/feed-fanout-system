@@ -46,8 +46,20 @@ function createUsersMock() {
 
 const CELEBRITY_THRESHOLD = 100;
 
-function createConfigMock(threshold: string = String(CELEBRITY_THRESHOLD)) {
-  return { getOrThrow: vi.fn().mockReturnValue(threshold) } as unknown as ConfigService;
+const FANOUT_CONCURRENCY = 3;
+
+function createConfigMock(overrides: Record<string, string> = {}) {
+  const values: Record<string, string> = {
+    CELEBRITY_FOLLOWER_THRESHOLD: String(CELEBRITY_THRESHOLD),
+    FEED_FANOUT_CONCURRENCY: String(FANOUT_CONCURRENCY),
+    ...overrides,
+  };
+  return {
+    getOrThrow: vi.fn((key: string) => {
+      if (!(key in values)) throw new Error(`missing ${key}`);
+      return values[key];
+    }),
+  } as unknown as ConfigService;
 }
 
 function authorWithFollowers(followerCount: number) {
@@ -91,7 +103,10 @@ describe('FanoutConsumer', () => {
   async function deliver(payload: PostCreatedEvent): Promise<void> {
     await consumer.onModuleInit();
     const onMessage = vi.mocked(kafka.subscribe).mock.calls[0][2];
-    await onMessage({ topic: 'post.created', partition: 0, offset: '7', value: JSON.stringify(payload) });
+    await onMessage(
+      { topic: 'post.created', partition: 0, offset: '7', value: JSON.stringify(payload) },
+      { heartbeat: vi.fn() },
+    );
   }
 
   it('subscribes to post.created on the feed-fanout-consumer group on module init', async () => {
@@ -197,9 +212,58 @@ describe('FanoutConsumer', () => {
     });
 
     it.each(['0', '-5', '1.5', 'abc'])('refuses to construct with an invalid threshold (%s)', (value) => {
-      expect(() => new FanoutConsumer(kafka, resilience, follows, users, redis, createConfigMock(value))).toThrow(
-        'CELEBRITY_FOLLOWER_THRESHOLD must be a positive integer',
-      );
+      expect(
+        () =>
+          new FanoutConsumer(
+            kafka,
+            resilience,
+            follows,
+            users,
+            redis,
+            createConfigMock({ CELEBRITY_FOLLOWER_THRESHOLD: value }),
+          ),
+      ).toThrow('CELEBRITY_FOLLOWER_THRESHOLD must be a positive integer');
+    });
+  });
+
+  describe('backpressure (spec 09 Part 3)', () => {
+    it('never has more than FEED_FANOUT_CONCURRENCY follower writes in flight', async () => {
+      const followerIds = Array.from({ length: 20 }, (_, index) => `follower-${index}`);
+      vi.mocked(follows.getFollowerIds).mockResolvedValue(followerIds);
+      let inFlight = 0;
+      let peak = 0;
+      vi.mocked(redis.zAdd).mockImplementation(async () => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await new Promise((resolve) => setImmediate(resolve));
+        inFlight -= 1;
+        return 1;
+      });
+
+      await deliver(event);
+
+      expect(redis.zAdd).toHaveBeenCalledTimes(20);
+      expect(peak).toBe(FANOUT_CONCURRENCY);
+    });
+
+    it('passes the batch heartbeat through to processWithResilience', async () => {
+      vi.mocked(follows.getFollowerIds).mockResolvedValue([]);
+      await consumer.onModuleInit();
+      const onMessage = vi.mocked(kafka.subscribe).mock.calls[0][2];
+      const heartbeat = vi.fn();
+
+      await onMessage({ topic: 'post.created', partition: 0, offset: '7', value: JSON.stringify(event) }, { heartbeat });
+
+      const options = vi.mocked(resilience.processWithResilience).mock
+        .calls[0][2] as ResilienceOptions<PostCreatedEvent>;
+      expect(options.heartbeat).toBe(heartbeat);
+    });
+
+    it.each(['0', '-1', 'abc'])('refuses to construct with an invalid FEED_FANOUT_CONCURRENCY (%s)', (value) => {
+      expect(
+        () =>
+          new FanoutConsumer(kafka, resilience, follows, users, redis, createConfigMock({ FEED_FANOUT_CONCURRENCY: value })),
+      ).toThrow('FEED_FANOUT_CONCURRENCY must be a positive integer');
     });
   });
 });

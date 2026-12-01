@@ -1184,6 +1184,156 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
   take up to ~23.5s (4 × 5s + 3.5s of backoff), under kafkajs's default
   30s session timeout; Part 3 adds a heartbeat between messages.
 
+#### Part 3 — `eachBatch` + concurrency cap + lag monitoring
+
+- **Status:** Done
+- **What was built:**
+  - `KafkaService.subscribe` runs both consumers with `eachBatch` and
+    `eachBatchAutoResolve: false`. Each message in the batch is handled in
+    order: stop if `!isRunning() || isStale()`, hand the raw
+    `ConsumedMessage` plus `{ heartbeat }` to the consumer, then
+    `resolveOffset(message.offset)` and `heartbeat()`. A message that
+    throws (only possible when its DLQ publish fails) stops the batch;
+    kafkajs then commits the offsets resolved so far and redelivers from
+    the failed message.
+  - `ResilientProcessor.processWithResilience` takes an optional
+    `heartbeat`, called after each backoff sleep and before the next
+    attempt. A failed heartbeat is logged as a warning
+    (`Heartbeat while retrying {id} failed`) and the retries continue;
+    if the session was really lost, the `isStale()`/rebalance path
+    handles it.
+  - `src/feed/map-with-concurrency.ts` (new):
+    `mapSettledWithConcurrency(items, limit, fn)` — a small worker pool
+    with `Promise.allSettled`-style results, rather than a dependency such
+    as `p-limit`. `FanoutConsumer` runs its per-follower `zAdd`s through
+    it with `FEED_FANOUT_CONCURRENCY`; every write is still attempted, and
+    any failure throws the whole message into retry as in Part 2. The log
+    line now reads `... to n/total followers (at most N writes in flight)`.
+  - `SearchService` reads and validates `SEARCH_INDEXER_CONCURRENCY` and
+    logs it at startup, but each message is a single index call, so it
+    has no effect today: search indexing is sequential, as the spec says.
+  - `src/kafka/consumer-lag-monitor.ts` (new): `ConsumerLagMonitor`, built
+    in `KafkaService`'s constructor from `consumerClient.admin()` — the
+    consumer-side client with kafkajs's default retry, not the producer's
+    `retries: 0` client. `subscribe` registers each group/topic. Lag =
+    topic high watermark − the group's committed offset, summed over
+    partitions (a never-committed partition, `-1`, counts as offset 0).
+    Above `CONSUMER_LAG_WARNING_THRESHOLD` it logs
+    `Consumer group {g} is {lag} messages behind on {topic} (warning threshold N)`;
+    below it, nothing. Started in `onModuleInit` without awaiting, so it
+    never blocks bootstrap; any failure (including Kafka being down) is
+    caught, logged as `Consumer lag check failed; retrying in 30s: ...`,
+    and the admin client is disconnected so the next check reconnects.
+    Stopped first in `onModuleDestroy`.
+  - `src/feed/celebrity-threshold.ts`: its positive-integer check was
+    extracted into an exported `readPositiveIntConfig(configService, name)`
+    so `FanoutConsumer` can validate `FEED_FANOUT_CONCURRENCY` with the
+    same reader. `readCelebrityFollowerThreshold` calls it; behavior and
+    error message are unchanged.
+  - `.env.example`: `FEED_FANOUT_CONCURRENCY=10`,
+    `SEARCH_INDEXER_CONCURRENCY=10`, `CONSUMER_LAG_WARNING_THRESHOLD=100`.
+  - Tests: new `map-with-concurrency.spec.ts` (cap respected with the next
+    call started as a slot frees, outcomes in input order incl.
+    rejections, fewer items than the limit, empty input, invalid limit)
+    and `consumer-lag-monitor.spec.ts` (lag math, summed across
+    partitions, never-committed partition = 0; first check after the
+    initial delay then every interval, warning only above the threshold;
+    every watched group checked; admin connected once; Kafka down → warns,
+    never throws, reconnects next time; never overlaps; `stop()`);
+    `kafka.service.spec.ts` (`eachBatch` order, raw forwarding,
+    resolve-then-heartbeat, stops when not running or stale, partial
+    resolve on error, admin client from the consumer client, lag-monitor
+    wiring); `resilient-processor.spec.ts` (+3: heartbeat before each
+    retry after its backoff, none when the first attempt succeeds, a
+    failed heartbeat doesn't stop the retries); `fanout-consumer.spec.ts`
+    (peak in-flight writes = 3 of 20 followers, heartbeat passthrough,
+    invalid concurrency); `search.service.spec.ts` (heartbeat passthrough,
+    invalid concurrency) — 180 tests passing (was 144), `tsc --noEmit`,
+    `oxlint` and `nest build` clean.
+- **Verified live** (built app on port 3001 with
+  `FEED_FANOUT_CONCURRENCY=3 CONSUMER_LAG_WARNING_THRESHOLD=5
+  RATE_LIMIT_POSTS_MAX=100` inline, `.env` not touched; one member per
+  consumer group). All four checks passed:
+  - **A — Part 2's 7 checks under `eachBatch`:** all 7 passed (keys + TTL,
+    duplicate skipped, 3 retries at 500/1000/2000ms → both DLQs with
+    `retryCount: 3`, non-JSON → both DLQs with `retryCount: 0`, next post
+    unaffected, Redis-down fan-out → DLQ while search indexed, replay of
+    the DLQ payload fanned out). The first replay attempt in check 7 was a
+    test-script error (pretty-printed JSON sent as 5 console-producer
+    lines, each correctly dead-lettered as malformed); re-sent as one line,
+    it passed.
+  - **B — concurrency cap:** an author with 30 followers; the post's
+    fan-out was reset and its event republished while Redis writes were
+    paused (`CLIENT PAUSE 10000 WRITE`; 10s rather than the planned 3s
+    because the console producer takes 1–3s to start). With cap 3, the
+    app's connection had 1 `ZADD` held by Redis and exactly 250 bytes
+    (2 more `ZADD`s) queued behind it; after the pause, `MONITOR` showed
+    the 30 `ZADD`s in groups of 3 (~0.01ms apart inside a group,
+    0.4–6ms between groups). Control with cap 30: 1 held + 3625 bytes
+    (29) queued, then one burst of 30. Both runs wrote 30/30 feeds.
+  - **C — lag warning and DLQ under a stalled consumer:**
+    `docker compose pause elasticsearch`, then 10 posts. The first lag
+    check warned `search-indexer-consumer is 10 messages behind`, then
+    `9` on each check until the batch finished; no warning for
+    `feed-fanout-consumer`, which fanned out all 10 at lag 0. Search
+    messages went through one at a time, each taking ~23.5s (4 × 5s
+    timeouts + 3.5s backoff) before going to `post.created.search.dlq`.
+    Group snapshots 45s apart and at the end: `Stable`, same member id,
+    no rebalance. All 10 posts were dead-lettered (`post.created` offsets
+    109–118, `retryCount: 3`, `Request timed out`), exactly the 10 created;
+    none in `post.created.dlq`. After `unpause`, no warning on the next
+    three checks. Before replay `GET /search?q=lagcheck` found 0 of the 10;
+    after republishing the 10 `originalPayload`s to `post.created`, search
+    indexed all 10 (keys set) and fan-out skipped all 10 as already
+    processed (feed `ZCARD` stayed 10); `GET /search` found 10 of 10.
+    The lag drop to 0 came from the backlog draining into the DLQ (it
+    finished before the unpause), not from Elasticsearch coming back.
+  - **D — Kafka down:** Kafka stopped for 45s with the app running. One
+    `Consumer lag check failed; retrying in 30s: Connection error` warning;
+    the app process stayed up; kafkajs crashed and restarted both
+    consumers on its own backoff. After Kafka returned, both groups
+    rejoined, lag checks ran silently (a failure always logs), and a new
+    post was fanned out and indexed with lag 0.
+- **Deviations from spec / interpretations:**
+  1. **Offsets are resolved per message, committed per batch.** The spec
+     wording is "the batch's offset is committed only after every message
+     in it has been processed or routed to the DLQ" (Part 3), and "after
+     the DLQ publish succeeds, the original message's offset is committed"
+     (Part 2). Interpretation: `resolveOffset` after each message, with
+     kafkajs's default auto-commit (no interval or threshold), which
+     commits at the end of the batch, when `eachBatch` throws, on a
+     rebalance, and on shutdown. So a DLQ-publish failure or a rebalance
+     mid-batch keeps the progress made so far; only a hard crash
+     mid-batch redelivers already-processed messages, which the Part 2
+     idempotency keys skip. Seen in C: lag stayed at 9 while the 9-message
+     batch was in progress, then dropped to 0 at once.
+  2. **Heartbeat between retry attempts**, not only between messages: one
+     message can take ~23.5s (see Part 2 notes), close to the 30s session
+     timeout, so the retry loop heartbeats after each backoff.
+  3. **Lag check interval:** first check 10s after startup, then every
+     30s, as constants in `consumer-lag-monitor.ts`
+     (`LAG_CHECK_INITIAL_DELAY_MS`, `LAG_CHECK_INTERVAL_MS`), not env
+     vars. Checks are chained with `setTimeout`, so they never overlap.
+  4. **`SEARCH_INDEXER_CONCURRENCY`** is read and validated for
+     consistency with the spec, but has no effect (one index call per
+     message).
+- **Known technical debt (to resolve in MVP item 9, cleanup):** the
+  positive-integer env parsing exists in 4 copies:
+  `rate-limit.guard.ts` (spec 08), `celebrity-threshold.ts`'s
+  `readPositiveIntConfig` (now also used for `FEED_FANOUT_CONCURRENCY`),
+  `search.service.ts` (inline, `SEARCH_INDEXER_CONCURRENCY`) and
+  `kafka.service.ts` (`CONSUMER_LAG_WARNING_THRESHOLD`). They should
+  become one shared helper (and `readPositiveIntConfig` shouldn't live in
+  a file named for the celebrity threshold). Not refactored now, by
+  decision.
+- **Notes:** The lag check measures a consumer falling behind while
+  running (as in C); a backlog built while the app is stopped is only
+  warned about if it's still there 10s after startup. Lag is
+  high watermark − committed offset, so it includes the batch in
+  progress (see interpretation 1). During a long Elasticsearch outage the
+  search consumer drains its backlog into the DLQ at ~23.5s per message,
+  and the posts need a manual replay afterwards, as for Redis in Part 2.
+
 ## Deferred decisions log
 
 Tracks decisions explicitly deferred from a context file to a later feature

@@ -20,6 +20,11 @@ export interface ResilienceOptions<T> {
   // postId). Anything other than a non-empty string means the message is
   // malformed.
   idempotencyId: (payload: T) => unknown;
+  // Called before every retry attempt (spec 09 Part 3). One message can take
+  // ~23.5s when Elasticsearch hangs (4 × 5s requestTimeout + 3.5s backoff),
+  // too close to kafkajs's 30s session timeout to rely only on the heartbeat
+  // between messages.
+  heartbeat?: () => Promise<void>;
 }
 
 export interface DeadLetterRecord extends Record<string, unknown> {
@@ -82,6 +87,7 @@ export class ResilientProcessor {
     for (let attempt = 0; attempt <= RETRY_BACKOFF_MS.length; attempt++) {
       if (attempt > 0) {
         await sleep(RETRY_BACKOFF_MS[attempt - 1]);
+        await this.heartbeat(options, id);
       }
       try {
         await handlerFn(payload);
@@ -128,6 +134,21 @@ export class ResilientProcessor {
       return { ok: false, reason: 'payload has no idempotency id' };
     }
     return { ok: true, payload, id };
+  }
+
+  // A failed heartbeat (e.g. a rebalance has started) doesn't abort the
+  // message mid-retry: it's logged, the attempts continue, and the heartbeat
+  // KafkaService sends after the message surfaces the rebalance to kafkajs
+  // the normal way. If the partition did move, the new owner may process the
+  // same message again; the idempotency key (or the writes' own idempotency)
+  // covers that.
+  private async heartbeat<T>(options: ResilienceOptions<T>, id: string): Promise<void> {
+    if (!options.heartbeat) return;
+    try {
+      await options.heartbeat();
+    } catch (error) {
+      this.logger.warn(`[${options.consumerName}] Heartbeat while retrying ${id} failed: ${errorMessageOf(error)}`);
+    }
   }
 
   // Fails open: if Redis can't be read, process anyway. The consumers' writes

@@ -61,13 +61,24 @@ function createMockConsumer(): MockConsumer {
   };
 }
 
+function createMockAdmin() {
+  return {
+    connect: vi.fn().mockResolvedValue(undefined),
+    disconnect: vi.fn().mockResolvedValue(undefined),
+    fetchTopicOffsets: vi.fn().mockResolvedValue([]),
+    fetchOffsets: vi.fn().mockResolvedValue([]),
+  };
+}
+
 let mockProducer: MockProducer;
 let mockConsumer: MockConsumer;
+let mockAdmin: ReturnType<typeof createMockAdmin>;
 
 type MockKafkaInstance = {
   config: { retry?: { retries: number } };
   producer: ReturnType<typeof vi.fn>;
   consumer: ReturnType<typeof vi.fn>;
+  admin: ReturnType<typeof vi.fn>;
 };
 // Every `new Kafka(...)` the service makes, in order, so tests can tell the
 // producer's client from the consumer's client.
@@ -86,6 +97,7 @@ vi.mock('kafkajs', () => ({
       config,
       producer: vi.fn(() => mockProducer),
       consumer: vi.fn(() => mockConsumer),
+      admin: vi.fn(() => mockAdmin),
     };
     kafkaInstances.push(instance);
     return instance;
@@ -96,8 +108,32 @@ vi.mock('kafkajs', () => ({
 // Imported after the mock so KafkaService's `new Kafka(...)` resolves to the mock above.
 const { KafkaService, kafkaLogCreator } = await import('./kafka.service.js');
 
-function createConfigMock(): ConfigService {
-  return { getOrThrow: vi.fn().mockReturnValue('localhost:9092') } as unknown as ConfigService;
+function createConfigMock(overrides: Record<string, string> = {}): ConfigService {
+  const values: Record<string, string> = {
+    KAFKA_BROKER: 'localhost:9092',
+    CONSUMER_LAG_WARNING_THRESHOLD: '100',
+    ...overrides,
+  };
+  return {
+    getOrThrow: vi.fn((key: string) => {
+      if (!(key in values)) throw new Error(`missing ${key}`);
+      return values[key];
+    }),
+  } as unknown as ConfigService;
+}
+
+// What kafkajs passes to eachBatch, with spies for the helpers.
+function batchPayload(
+  messages: Array<{ offset: string; value: Buffer | null }>,
+  { running = () => true, stale = () => false }: { running?: () => boolean; stale?: () => boolean } = {},
+) {
+  return {
+    batch: { topic: 'topic-1', partition: 0, messages },
+    resolveOffset: vi.fn(),
+    heartbeat: vi.fn().mockResolvedValue(undefined),
+    isRunning: vi.fn(running),
+    isStale: vi.fn(stale),
+  };
 }
 
 describe('KafkaService', () => {
@@ -105,6 +141,7 @@ describe('KafkaService', () => {
     vi.useFakeTimers();
     mockProducer = createMockProducer();
     mockConsumer = createMockConsumer();
+    mockAdmin = createMockAdmin();
     kafkaInstances = [];
   });
 
@@ -192,45 +229,139 @@ describe('KafkaService', () => {
       expect(mockConsumer.run).toHaveBeenCalledTimes(1);
     });
 
-    it('forwards each message to the handler raw (unparsed), with its topic, partition and offset', async () => {
+    async function subscribeAndGetRunConfig(onMessage: (...args: never[]) => Promise<void>) {
       const service = new KafkaService(createConfigMock());
-      const onMessage = vi.fn();
-
-      await service.subscribe('group-1', 'topic-1', onMessage);
+      await service.subscribe('group-1', 'topic-1', onMessage as never);
       await vi.advanceTimersByTimeAsync(0);
+      return mockConsumer.run.mock.calls[0][0];
+    }
 
-      const { eachMessage } = mockConsumer.run.mock.calls[0][0];
-      await eachMessage({ topic: 'topic-1', partition: 0, message: { offset: '5', value: Buffer.from('{not json') } });
+    it('runs with eachBatch and manual offset resolution (no eachMessage, no auto-resolve)', async () => {
+      const runConfig = await subscribeAndGetRunConfig(vi.fn());
+
+      expect(runConfig.eachBatchAutoResolve).toBe(false);
+      expect(runConfig.eachBatch).toEqual(expect.any(Function));
+      expect(runConfig.eachMessage).toBeUndefined();
+    });
+
+    it('hands over a batch one message at a time, in order, each finishing before the next starts', async () => {
+      const events: string[] = [];
+      const onMessage = vi.fn(async (message: { offset: string }) => {
+        events.push(`start ${message.offset}`);
+        await Promise.resolve();
+        events.push(`end ${message.offset}`);
+      });
+      const { eachBatch } = await subscribeAndGetRunConfig(onMessage);
+      const payload = batchPayload([
+        { offset: '5', value: Buffer.from('a') },
+        { offset: '6', value: Buffer.from('b') },
+        { offset: '7', value: Buffer.from('c') },
+      ]);
+
+      await eachBatch(payload);
+
+      expect(events).toEqual(['start 5', 'end 5', 'start 6', 'end 6', 'start 7', 'end 7']);
+    });
+
+    it('forwards each message raw (unparsed) with topic, partition and offset, plus the batch heartbeat', async () => {
+      const onMessage = vi.fn();
+      const { eachBatch } = await subscribeAndGetRunConfig(onMessage);
+      const payload = batchPayload([
+        { offset: '5', value: Buffer.from('{not json') },
+        { offset: '6', value: null },
+      ]);
+
+      await eachBatch(payload);
 
       // Not parsed here: a malformed value must reach the handler (and from
       // there a DLQ), not throw inside kafkajs and crash the consumer.
-      expect(onMessage).toHaveBeenCalledWith({ topic: 'topic-1', partition: 0, offset: '5', value: '{not json' });
+      expect(onMessage).toHaveBeenNthCalledWith(
+        1,
+        { topic: 'topic-1', partition: 0, offset: '5', value: '{not json' },
+        { heartbeat: payload.heartbeat },
+      );
+      expect(onMessage).toHaveBeenNthCalledWith(
+        2,
+        { topic: 'topic-1', partition: 0, offset: '6', value: null },
+        { heartbeat: payload.heartbeat },
+      );
     });
 
-    it('forwards a message with no value as null', async () => {
-      const service = new KafkaService(createConfigMock());
+    it('resolves each offset right after its message is handled, and heartbeats between messages', async () => {
+      const order: string[] = [];
+      const onMessage = vi.fn(async (message: { offset: string }) => void order.push(`handle ${message.offset}`));
+      const { eachBatch } = await subscribeAndGetRunConfig(onMessage);
+      const payload = batchPayload([
+        { offset: '5', value: Buffer.from('a') },
+        { offset: '6', value: Buffer.from('b') },
+      ]);
+      payload.resolveOffset.mockImplementation((offset: string) => void order.push(`resolve ${offset}`));
+      payload.heartbeat.mockImplementation(async () => void order.push('heartbeat'));
+
+      await eachBatch(payload);
+
+      expect(order).toEqual(['handle 5', 'resolve 5', 'heartbeat', 'handle 6', 'resolve 6', 'heartbeat']);
+    });
+
+    it('stops before the next message once the consumer is no longer running', async () => {
       const onMessage = vi.fn();
+      const { eachBatch } = await subscribeAndGetRunConfig(onMessage);
+      let running = true;
+      onMessage.mockImplementation(async () => {
+        running = false;
+      });
+      const payload = batchPayload(
+        [
+          { offset: '5', value: Buffer.from('a') },
+          { offset: '6', value: Buffer.from('b') },
+        ],
+        { running: () => running },
+      );
 
-      await service.subscribe('group-1', 'topic-1', onMessage);
-      await vi.advanceTimersByTimeAsync(0);
+      await eachBatch(payload);
 
-      const { eachMessage } = mockConsumer.run.mock.calls[0][0];
-      await eachMessage({ topic: 'topic-1', partition: 0, message: { offset: '6', value: null } });
-
-      expect(onMessage).toHaveBeenCalledWith({ topic: 'topic-1', partition: 0, offset: '6', value: null });
+      expect(onMessage).toHaveBeenCalledTimes(1);
+      expect(payload.resolveOffset).toHaveBeenCalledTimes(1);
+      expect(payload.resolveOffset).toHaveBeenCalledWith('5');
     });
 
-    it('lets a handler error propagate to kafkajs, so the offset is not committed', async () => {
-      const service = new KafkaService(createConfigMock());
+    it('stops before the next message once the batch is stale (rebalance)', async () => {
+      const onMessage = vi.fn();
+      const { eachBatch } = await subscribeAndGetRunConfig(onMessage);
+      let stale = false;
+      onMessage.mockImplementation(async () => {
+        stale = true;
+      });
+      const payload = batchPayload(
+        [
+          { offset: '5', value: Buffer.from('a') },
+          { offset: '6', value: Buffer.from('b') },
+        ],
+        { stale: () => stale },
+      );
+
+      await eachBatch(payload);
+
+      expect(onMessage).toHaveBeenCalledTimes(1);
+      expect(payload.resolveOffset).toHaveBeenCalledWith('5');
+      expect(payload.resolveOffset).not.toHaveBeenCalledWith('6');
+    });
+
+    it('on a handler error: earlier offsets stay resolved, the failing one is not, and the error reaches kafkajs', async () => {
       const error = new Error('DLQ publish failed');
+      const onMessage = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(error);
+      const { eachBatch } = await subscribeAndGetRunConfig(onMessage);
+      const payload = batchPayload([
+        { offset: '5', value: Buffer.from('a') },
+        { offset: '6', value: Buffer.from('b') },
+        { offset: '7', value: Buffer.from('c') },
+      ]);
 
-      await service.subscribe('group-1', 'topic-1', vi.fn().mockRejectedValue(error));
-      await vi.advanceTimersByTimeAsync(0);
+      await expect(eachBatch(payload)).rejects.toBe(error);
 
-      const { eachMessage } = mockConsumer.run.mock.calls[0][0];
-      await expect(
-        eachMessage({ topic: 'topic-1', partition: 0, message: { offset: '7', value: Buffer.from('{}') } }),
-      ).rejects.toBe(error);
+      expect(payload.resolveOffset).toHaveBeenCalledTimes(1);
+      expect(payload.resolveOffset).toHaveBeenCalledWith('5');
+      expect(onMessage).toHaveBeenCalledTimes(2);
     });
 
     it('keeps retrying until the consumer starts running, with no app restart', async () => {
@@ -267,11 +398,62 @@ describe('KafkaService', () => {
       expect(consumerClient.producer).not.toHaveBeenCalled();
     });
 
+    it('builds the lag-check admin client from the consumer-side client, not the retries: 0 producer client', () => {
+      new KafkaService(createConfigMock());
+
+      const producerClient = kafkaInstances.find((instance) => instance.producer.mock.calls.length > 0)!;
+      const adminClient = kafkaInstances.find((instance) => instance.admin.mock.calls.length > 0)!;
+      expect(adminClient).not.toBe(producerClient);
+      expect(adminClient.config.retry).toBeUndefined();
+    });
+
     it('keeps the producer at retries: 1 so the idempotent producer accepts the client-level 0', () => {
       new KafkaService(createConfigMock());
 
       const producerClient = kafkaInstances.find((instance) => instance.producer.mock.calls.length > 0)!;
       expect(producerClient.producer).toHaveBeenCalledWith({ idempotent: true, retry: { retries: 1 } });
+    });
+  });
+
+  describe('consumer lag monitoring', () => {
+    it('refuses to construct with an invalid CONSUMER_LAG_WARNING_THRESHOLD', () => {
+      expect(() => new KafkaService(createConfigMock({ CONSUMER_LAG_WARNING_THRESHOLD: '0' }))).toThrow(
+        'CONSUMER_LAG_WARNING_THRESHOLD must be a positive integer',
+      );
+    });
+
+    it('checks lag for every subscribed group, without blocking startup on Kafka', async () => {
+      mockAdmin.connect.mockRejectedValue(new Error('ECONNREFUSED'));
+      const service = new KafkaService(createConfigMock());
+
+      expect(() => service.onModuleInit()).not.toThrow();
+      await service.subscribe('feed-fanout-consumer', 'post.created', vi.fn());
+      await service.subscribe('search-indexer-consumer', 'post.created', vi.fn());
+
+      // Kafka down: the first check fails quietly, the next one tries again.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(mockAdmin.connect).toHaveBeenCalledTimes(1);
+
+      mockAdmin.connect.mockResolvedValue(undefined);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(mockAdmin.fetchOffsets).toHaveBeenCalledWith({ groupId: 'feed-fanout-consumer', topics: ['post.created'] });
+      expect(mockAdmin.fetchOffsets).toHaveBeenCalledWith({
+        groupId: 'search-indexer-consumer',
+        topics: ['post.created'],
+      });
+
+      await service.onModuleDestroy();
+    });
+
+    it('stops the lag checks on module destroy', async () => {
+      const service = new KafkaService(createConfigMock());
+      service.onModuleInit();
+      await service.subscribe('g', 't', vi.fn());
+
+      await service.onModuleDestroy();
+      await vi.advanceTimersByTimeAsync(120_000);
+
+      expect(mockAdmin.fetchOffsets).not.toHaveBeenCalled();
     });
   });
 

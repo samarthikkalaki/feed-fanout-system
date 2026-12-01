@@ -5,7 +5,8 @@ import { KafkaService } from '../kafka/kafka.service.js';
 import { ResilientProcessor } from '../kafka/resilient-processor.js';
 import { RedisService } from '../redis/redis.service.js';
 import { UsersService } from '../users/users.service.js';
-import { celebrityPostsKey, readCelebrityFollowerThreshold } from './celebrity-threshold.js';
+import { celebrityPostsKey, readCelebrityFollowerThreshold, readPositiveIntConfig } from './celebrity-threshold.js';
+import { mapSettledWithConcurrency } from './map-with-concurrency.js';
 
 const POST_CREATED_TOPIC = 'post.created';
 const FEED_FANOUT_CONSUMER_GROUP = 'feed-fanout-consumer';
@@ -24,6 +25,8 @@ type PostCreatedEvent = {
 export class FanoutConsumer implements OnModuleInit {
   private readonly logger = new Logger(FanoutConsumer.name);
   private readonly celebrityFollowerThreshold: number;
+  // Spec 09 Part 3: most per-follower Redis writes in flight for one message.
+  private readonly fanoutConcurrency: number;
 
   constructor(
     private readonly kafka: KafkaService,
@@ -34,14 +37,16 @@ export class FanoutConsumer implements OnModuleInit {
     configService: ConfigService,
   ) {
     this.celebrityFollowerThreshold = readCelebrityFollowerThreshold(configService);
+    this.fanoutConcurrency = readPositiveIntConfig(configService, 'FEED_FANOUT_CONCURRENCY');
   }
 
   async onModuleInit(): Promise<void> {
-    await this.kafka.subscribe(FEED_FANOUT_CONSUMER_GROUP, POST_CREATED_TOPIC, (message) =>
+    await this.kafka.subscribe(FEED_FANOUT_CONSUMER_GROUP, POST_CREATED_TOPIC, (message, { heartbeat }) =>
       this.resilience.processWithResilience<PostCreatedEvent>(message, (event) => this.handlePostCreated(event), {
         consumerName: FEED_FANOUT_CONSUMER_NAME,
         dlqTopic: FEED_FANOUT_DLQ_TOPIC,
         idempotencyId: (event) => event.postId,
+        heartbeat,
       }),
     );
   }
@@ -82,23 +87,27 @@ export class FanoutConsumer implements OnModuleInit {
   private async fanOutToFollowers(postId: string, authorId: string, score: number): Promise<void> {
     const followerIds = await this.follows.getFollowerIds(authorId);
 
-    // One failed write doesn't stop the rest (each is logged), but the
-    // message as a whole fails afterwards so it gets retried.
-    let fannedOutCount = 0;
-    for (const followerId of followerIds) {
-      try {
-        await this.redis.zAdd(`feed:${followerId}`, score, postId);
-        fannedOutCount += 1;
-      } catch (error) {
-        this.logger.error(`Failed to write post ${postId} to feed:${followerId}`, error);
+    // At most fanoutConcurrency writes in flight, however many followers. One
+    // failed write doesn't stop the rest (each is logged), but the message as
+    // a whole fails afterwards so it gets retried.
+    const results = await mapSettledWithConcurrency(followerIds, this.fanoutConcurrency, (followerId) =>
+      this.redis.zAdd(`feed:${followerId}`, score, postId),
+    );
+    results.forEach((result, index) => {
+      if (result.status === 'rejected') {
+        this.logger.error(`Failed to write post ${postId} to feed:${followerIds[index]}`, result.reason);
       }
-    }
+    });
+    const fannedOutCount = results.filter((result) => result.status === 'fulfilled').length;
 
     if (fannedOutCount < followerIds.length) {
       throw new Error(
         `Fan-out of post ${postId} incomplete: ${followerIds.length - fannedOutCount}/${followerIds.length} writes failed`,
       );
     }
-    this.logger.log(`Fanned out post ${postId} to ${fannedOutCount}/${followerIds.length} followers`);
+    this.logger.log(
+      `Fanned out post ${postId} to ${fannedOutCount}/${followerIds.length} followers ` +
+        `(at most ${this.fanoutConcurrency} writes in flight)`,
+    );
   }
 }

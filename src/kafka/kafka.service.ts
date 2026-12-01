@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Consumer, Kafka, logLevel as KafkaLogLevel, LogEntry, Producer } from 'kafkajs';
+import { ConsumerLagMonitor } from './consumer-lag-monitor.js';
 
 // kafkajs's RequestQueue reschedules its idle check as `throttledUntil - Date.now()`,
 // which is negative whenever there's no broker-side throttling (throttledUntil defaults
@@ -79,6 +80,22 @@ export interface ConsumedMessage {
   value: string | null;
 }
 
+// Per-batch helpers handed to the caller alongside each message. heartbeat()
+// tells the group coordinator this consumer is still alive; a handler that can
+// run long (retries with backoff) should call it between attempts, so a slow
+// message never outlasts the session timeout (kafkajs default 30s).
+export interface MessageContext {
+  heartbeat: () => Promise<void>;
+}
+
+function parsePositiveInt(value: string, name: string): number {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    throw new Error(`${name} must be a positive integer, got "${value}"`);
+  }
+  return parsed;
+}
+
 @Injectable()
 export class KafkaService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(KafkaService.name);
@@ -86,6 +103,7 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
   private readonly consumerClient: Kafka;
   private readonly producer: Producer;
   private readonly consumers: Consumer[] = [];
+  private readonly lagMonitor: ConsumerLagMonitor;
   private shuttingDown = false;
 
   constructor(private readonly configService: ConfigService) {
@@ -141,13 +159,26 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
     // the retry loop below, so one listener covers both first-connect and
     // cold-start-recovery logging.
     this.producer.on(this.producer.events.CONNECT, () => this.logger.log('Connected to Kafka'));
+
+    // Spec 09 Part 3. The admin client comes from the consumer-side client
+    // (kafkajs's default, growing retry), not the producer's retries: 0
+    // client. Lag checks run on their own timer, so waiting out a retry there
+    // never delays a request.
+    this.lagMonitor = new ConsumerLagMonitor(
+      this.consumerClient.admin(),
+      parsePositiveInt(
+        this.configService.getOrThrow<string>('CONSUMER_LAG_WARNING_THRESHOLD'),
+        'CONSUMER_LAG_WARNING_THRESHOLD',
+      ),
+    );
   }
 
   onModuleInit(): void {
     // Not awaited: Kafka being unreachable at startup must not block Nest's
     // bootstrap or any request path that doesn't touch Kafka (e.g.
-    // GET /users).
+    // GET /users). Same for the lag monitor, which only schedules its checks.
     void this.connectProducerWithRetry();
+    this.lagMonitor.start();
   }
 
   private async connectProducerWithRetry(): Promise<void> {
@@ -164,6 +195,7 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
 
   async onModuleDestroy(): Promise<void> {
     this.shuttingDown = true;
+    await this.lagMonitor.stop();
     await this.producer.disconnect();
     await Promise.all(this.consumers.map((consumer) => consumer.disconnect()));
   }
@@ -189,10 +221,16 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
   // means, and what to do with it are entirely up to the caller (normally
   // via ResilientProcessor.processWithResilience).
   //
-  // If onMessage throws, the message's offset is not committed and kafkajs
-  // redelivers it (its own consumer retry, then crash-restart from the last
-  // committed offset). ResilientProcessor relies on this when it can't
-  // publish to a DLQ.
+  // Messages arrive via eachBatch but are handed over one at a time, in
+  // order, each awaited before the next (spec 09 Part 3): parallelism, if
+  // any, belongs inside a single message's handling. Each message's offset is
+  // resolved as soon as onMessage returns, so a crash mid-batch only replays
+  // the unfinished tail of the batch.
+  //
+  // If onMessage throws, that message's offset is not resolved: kafkajs
+  // commits the offsets resolved so far, then redelivers from there (its own
+  // consumer retry, then crash-restart). ResilientProcessor relies on this
+  // when it can't publish to a DLQ.
   //
   // Callers (e.g. FanoutConsumer.onModuleInit) await this, so — same
   // reasoning as the producer above — it must not block on Kafka actually
@@ -202,10 +240,11 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
   async subscribe(
     groupId: string,
     topic: string,
-    onMessage: (message: ConsumedMessage) => Promise<void>,
+    onMessage: (message: ConsumedMessage, context: MessageContext) => Promise<void>,
   ): Promise<void> {
     const consumer = this.createConsumer(groupId);
     this.consumers.push(consumer);
+    this.lagMonitor.watch(groupId, topic);
     this.logRecoveryAfterCrash(consumer, groupId, topic);
     void this.runConsumerWithRetry(consumer, groupId, topic, onMessage);
   }
@@ -233,20 +272,33 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
     consumer: Consumer,
     groupId: string,
     topic: string,
-    onMessage: (message: ConsumedMessage) => Promise<void>,
+    onMessage: (message: ConsumedMessage, context: MessageContext) => Promise<void>,
   ): Promise<void> {
     while (!this.shuttingDown) {
       try {
         await consumer.connect();
         await consumer.subscribe({ topic, fromBeginning: false });
         await consumer.run({
-          eachMessage: async ({ topic: messageTopic, partition, message }) => {
-            await onMessage({
-              topic: messageTopic,
-              partition,
-              offset: message.offset,
-              value: message.value ? message.value.toString() : null,
-            });
+          // Offsets are resolved per message below, never wholesale at the
+          // end of the batch.
+          eachBatchAutoResolve: false,
+          eachBatch: async ({ batch, resolveOffset, heartbeat, isRunning, isStale }) => {
+            for (const message of batch.messages) {
+              // Stop cleanly on shutdown or a rebalance (the batch is stale
+              // once its partition has been reassigned or seeked).
+              if (!isRunning() || isStale()) break;
+              await onMessage(
+                {
+                  topic: batch.topic,
+                  partition: batch.partition,
+                  offset: message.offset,
+                  value: message.value ? message.value.toString() : null,
+                },
+                { heartbeat },
+              );
+              resolveOffset(message.offset);
+              await heartbeat();
+            }
           },
         });
         this.logger.log(`Consumer ${groupId} subscribed to ${topic}`);

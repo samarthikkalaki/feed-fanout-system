@@ -1,4 +1,5 @@
 import { Injectable, InternalServerErrorException, Logger, OnModuleInit } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { ElasticsearchService } from '../elasticsearch/elasticsearch.service.js';
 import { KafkaService } from '../kafka/kafka.service.js';
 import { ResilientProcessor } from '../kafka/resilient-processor.js';
@@ -41,20 +42,38 @@ export interface SearchResult {
 export class SearchService implements OnModuleInit {
   private readonly logger = new Logger(SearchService.name);
   private postsIndexReady = false;
+  private readonly indexerConcurrency: number;
 
   constructor(
     private readonly kafka: KafkaService,
     private readonly resilience: ResilientProcessor,
     private readonly elasticsearch: ElasticsearchService,
     private readonly posts: PostsService,
-  ) {}
+    configService: ConfigService,
+  ) {
+    const value = configService.getOrThrow<string>('SEARCH_INDEXER_CONCURRENCY');
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      throw new Error(`SEARCH_INDEXER_CONCURRENCY must be a positive integer, got "${value}"`);
+    }
+    this.indexerConcurrency = parsed;
+  }
 
   async onModuleInit(): Promise<void> {
-    await this.kafka.subscribe(SEARCH_INDEXER_CONSUMER_GROUP, POST_CREATED_TOPIC, (message) =>
+    // Spec 09 Part 3: each message is one index call and messages are
+    // processed one at a time, so there's never more than one write to bound.
+    // The setting is still read and validated, for consistency with
+    // FEED_FANOUT_CONCURRENCY and so a per-message write pool can use it later.
+    this.logger.log(
+      `search-indexer indexes one post per message, one message at a time ` +
+        `(SEARCH_INDEXER_CONCURRENCY=${this.indexerConcurrency})`,
+    );
+    await this.kafka.subscribe(SEARCH_INDEXER_CONSUMER_GROUP, POST_CREATED_TOPIC, (message, { heartbeat }) =>
       this.resilience.processWithResilience<PostCreatedEvent>(message, (event) => this.handlePostCreated(event), {
         consumerName: SEARCH_INDEXER_CONSUMER_NAME,
         dlqTopic: SEARCH_INDEXER_DLQ_TOPIC,
         idempotencyId: (event) => event.postId,
+        heartbeat,
       }),
     );
   }
