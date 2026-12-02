@@ -196,12 +196,6 @@ touching the file directly.
 This is the only feature spec that's purely infrastructure — every spec
 after this one builds actual behavior on top of what's set up here.
 
-## Current status / next step
-
-Spec locked (patched: replaced Prisma MCP server integration with Prisma
-Skills, since Prisma's current MCP server is remote-only and scoped to
-Prisma Postgres, not applicable to our self-hosted database).
-
 ## Note: global exception handling
 
 A global `PrismaExceptionFilter` (registered via `APP_FILTER`) was added

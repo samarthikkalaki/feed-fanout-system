@@ -1406,10 +1406,10 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
 
 ### 10 - readme-and-cleanup
 
-- **Status:** In progress — five parts, each implemented, verified and
-  committed separately, in order (1: cleanup; 2: Swagger API docs; 3: E2E
-  smoke tests; 4: README + architecture diagram; 5: repository hygiene,
-  human checklist). One entry per part below.
+- **Status:** Done — five parts, each implemented, verified and committed
+  separately, in order (1: cleanup; 2: Swagger API docs; 3: E2E smoke
+  tests; 4: README + architecture diagram; 5: repository hygiene, human
+  checklist). One entry per part below.
 
 #### Part 1 — cleanup
 
@@ -1704,6 +1704,11 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
 - **Approved by the human:** the README's step order
   (`cp .env.example .env` before `docker compose up -d`, plus
   `npx prisma generate`).
+
+#### Part 5 — repository hygiene before going public
+
+- **Status:** Done — the spec's checklist was completed by the human, not
+  the agent.
 
 ## Deferred decisions log
 

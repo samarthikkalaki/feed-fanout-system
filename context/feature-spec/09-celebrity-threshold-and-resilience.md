@@ -263,7 +263,3 @@ Update `architecture-context.md` once, after all four parts are done:
 - `RateLimitGuard` uses a single atomic increment-with-expiry call; a key
   created by the guard always has a TTL, verifiable via
   `TTL ratelimit:posts:{authorId}` in redis-cli right after a first post
-
-## Current status / next step
-
-Part 1 implemented and verified. Next: Part 2 (shared resilience handler).
