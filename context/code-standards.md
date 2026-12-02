@@ -106,10 +106,18 @@ through unaffected.
 - Infrastructure modules (`redis`, `elasticsearch`, `kafka`, `prisma`) are
   tested with mocked clients where practical — not against a live broker or
   cluster for unit tests.
-- No end-to-end test suite required for MVP — added as final polish
-  alongside spec `09`, see `project-overview.md` future scope section.
-- Tests live alongside the file they test (`post.service.spec.ts` next to
-  `post.service.ts`), standard Nest convention.
+- A small end-to-end smoke suite (spec `10` Part 3) lives in `test/` as
+  `*.e2e-spec.ts` and runs with `npm run test:e2e` (`vitest.config.e2e.ts`)
+  against the running Docker Compose stack, booting the real `AppModule`
+  in-process. It covers the main flows only (follow, feed, search, rate
+  limit); resilience behavior stays covered by unit tests. `npm test` is
+  unit-only. E2E tests use unique data per run, poll with a bounded timeout
+  for asynchronous results (never fixed sleeps), and set any config
+  overrides through `process.env` in the test setup, never by editing
+  `.env`.
+- Unit tests live alongside the file they test (`post.service.spec.ts` next
+  to `post.service.ts`), standard Nest convention; E2E tests are the one
+  exception, in `test/`.
 
 ## Logging
 

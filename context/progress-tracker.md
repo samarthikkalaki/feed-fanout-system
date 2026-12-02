@@ -1534,6 +1534,71 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
   "Host applications" hard rule to `ai-workflow-rules.md`. The Compose
   stack was left running afterwards.
 
+#### Part 3 — E2E smoke tests
+
+- **Status:** Done
+- **What was built:**
+  - `test/app.e2e-spec.ts` (new): boots the real `AppModule` in-process
+    with `Test.createTestingModule` against the running Docker Compose
+    stack and drives it over HTTP with `supertest` (already a dev
+    dependency). The 4 flows run in order on one app instance:
+    1. Users A and B are created, A follows B; `GET /users/:id` shows B's
+       `followerCount` as 1 and `GET /users/:id/followers` returns
+       `{ followerCount: 1, followerIds: [A] }`.
+    2. B posts; `GET /feed?userId=A` is polled until the post appears.
+    3. `GET /search?q=` with a distinctive word from the post's content
+       (`quokka{runId}`) is polled until the post appears.
+    4. A fresh author posts `RATE_LIMIT_POSTS_MAX` (3) times → 201 each;
+       the next → 429 with the limit in the message; the author's post
+       count in Postgres (via the app's `PrismaService`) is exactly 3.
+  - Unique data per run: usernames and content carry a `runId` (base-36
+    timestamp + random suffix), so no database reset is needed.
+  - Polling: `pollUntil` re-reads every 250ms for up to 10s; no fixed
+    sleeps.
+  - Rate limit: `RATE_LIMIT_POSTS_MAX=3` and
+    `RATE_LIMIT_POSTS_WINDOW_SECONDS=60` are set on `process.env` in
+    `beforeAll`, before the app is created (real env vars take precedence
+    over `.env` in `@nestjs/config`), and restored in `afterAll`. `.env`
+    not touched.
+  - Teardown: `afterAll` calls `app.close()`, which runs every
+    `onModuleDestroy`; after each run both `feed-fanout-consumer` and
+    `search-indexer-consumer` had no active members on the broker.
+  - `src/app-setup.ts` (new): `configureApp(app)` registers the global
+    `ValidationPipe` (same options); `main.ts` and the E2E setup both call
+    it, so the suite tests the real validation rather than a copy.
+    No runtime change.
+  - `vitest.config.e2e.ts` (already wired to `npm run test:e2e`): include
+    narrowed to `test/**/*.e2e-spec.ts`; `fileParallelism: false`,
+    `testTimeout` 20s, `hookTimeout` 60s. `npm test` stays unit-only (15
+    files, 183 tests; the unit config matches `*.spec.ts`, which
+    `*.e2e-spec.ts` doesn't).
+  - `code-standards.md`: the outdated "No end-to-end test suite required
+    for MVP" line is replaced with the E2E rules; tests living next to
+    their file is now stated as the unit-test rule, with `test/` as the
+    E2E exception.
+  - Prettier-clean (`src/`, `test/`, `vitest.config.e2e.ts`), `tsc
+    --noEmit`, `oxlint` and `nest build` clean (`test/` is excluded from
+    the build by `tsconfig.build.json`).
+- **Verified** (no other app instance running; both consumer groups had
+  no members before the first run): two consecutive runs of
+  `npm run test:e2e`, both 4/4 passing — run 1 in 9.3s, run 2 in 4.1s
+  (with `--reporter=verbose --silent=false` for timings: flow 1 80ms,
+  flow 2 3.1s, flow 3 37ms, flow 4 34ms). Flow 2's time is mostly the two
+  consumers joining their groups (~3s after boot, the broker's initial
+  rebalance delay) before the post is consumed.
+- **Deviations from spec:** None. Approved by the human: Vitest rather
+  than Jest for the E2E config (the project's test runner; the
+  `test:e2e` script and config already existed). Choice flagged:
+  `configureApp` extracted from `main.ts` rather than duplicating the
+  `ValidationPipe` line in the test.
+- **Notes:** The feed step depends on the consumers joining their groups
+  within the 10s poll. After a clean shutdown that takes ~3s; if a
+  previous member was killed without leaving (e.g. a dev server stopped
+  with `kill -9`), the broker waits out its 30s session timeout first and
+  flow 2 can time out — rerun once the old member has expired. Nest's
+  testing module logs only errors, so the app's own `Logger` lines don't
+  appear in the E2E output; kafkajs's console lines do.
+
 ## Deferred decisions log
 
 Tracks decisions explicitly deferred from a context file to a later feature
