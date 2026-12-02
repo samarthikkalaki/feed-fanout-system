@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Consumer, Kafka, logLevel as KafkaLogLevel, LogEntry, Producer } from 'kafkajs';
+import { readPositiveIntConfig } from '../shared/config/read-positive-int-config.js';
 import { ConsumerLagMonitor } from './consumer-lag-monitor.js';
 
 // kafkajs's RequestQueue reschedules its idle check as `throttledUntil - Date.now()`,
@@ -88,14 +89,6 @@ export interface MessageContext {
   heartbeat: () => Promise<void>;
 }
 
-function parsePositiveInt(value: string, name: string): number {
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed < 1) {
-    throw new Error(`${name} must be a positive integer, got "${value}"`);
-  }
-  return parsed;
-}
-
 @Injectable()
 export class KafkaService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(KafkaService.name);
@@ -166,10 +159,7 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
     // never delays a request.
     this.lagMonitor = new ConsumerLagMonitor(
       this.consumerClient.admin(),
-      parsePositiveInt(
-        this.configService.getOrThrow<string>('CONSUMER_LAG_WARNING_THRESHOLD'),
-        'CONSUMER_LAG_WARNING_THRESHOLD',
-      ),
+      readPositiveIntConfig(this.configService, 'CONSUMER_LAG_WARNING_THRESHOLD'),
     );
   }
 

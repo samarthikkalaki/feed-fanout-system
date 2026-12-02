@@ -18,6 +18,11 @@
   `new PrismaClient()`) directly inside a business module.
 - No business logic in controllers. Controllers validate input and delegate;
   services own the logic.
+- `src/shared/` holds pure, stateless helpers with no domain logic and no
+  external-system clients (e.g. `config/read-positive-int-config.ts`,
+  `map-with-concurrency.ts`). It is not a NestJS module. Any module, business
+  or infrastructure, may import from it — this is how an infrastructure
+  module uses a generic helper without importing from a business module.
 
 ## Infrastructure module startup resilience (applies to all: prisma, kafka, redis, elasticsearch)
 

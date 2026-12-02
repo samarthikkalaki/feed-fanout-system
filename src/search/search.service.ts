@@ -4,6 +4,7 @@ import { ElasticsearchService } from '../elasticsearch/elasticsearch.service.js'
 import { KafkaService } from '../kafka/kafka.service.js';
 import { ResilientProcessor } from '../kafka/resilient-processor.js';
 import { PostsService } from '../posts/posts.service.js';
+import { readPositiveIntConfig } from '../shared/config/read-positive-int-config.js';
 
 const POST_CREATED_TOPIC = 'post.created';
 // Deliberately its own group, separate from feed-fanout-consumer (spec 05):
@@ -51,12 +52,7 @@ export class SearchService implements OnModuleInit {
     private readonly posts: PostsService,
     configService: ConfigService,
   ) {
-    const value = configService.getOrThrow<string>('SEARCH_INDEXER_CONCURRENCY');
-    const parsed = Number(value);
-    if (!Number.isInteger(parsed) || parsed < 1) {
-      throw new Error(`SEARCH_INDEXER_CONCURRENCY must be a positive integer, got "${value}"`);
-    }
-    this.indexerConcurrency = parsed;
+    this.indexerConcurrency = readPositiveIntConfig(configService, 'SEARCH_INDEXER_CONCURRENCY');
   }
 
   async onModuleInit(): Promise<void> {

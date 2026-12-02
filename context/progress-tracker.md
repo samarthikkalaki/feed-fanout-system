@@ -1404,6 +1404,40 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
   `ratelimit:posts:{authorId}` and `processed:{consumerName}:{postId}`, and
   the two DLQ topics are listed next to the Kafka event contract.
 
+### 10 - readme-and-cleanup
+
+- **Status:** In progress — five parts, each implemented, verified and
+  committed separately, in order (1: cleanup; 2: Swagger API docs; 3: E2E
+  smoke tests; 4: README + architecture diagram; 5: repository hygiene,
+  human checklist). One entry per part below.
+
+#### Part 1 — cleanup
+
+- **Status:** In progress — shared-helper refactor done; formatting pass
+  (Prettier across `src/` and `test/`, its own commit) not yet run.
+- **What was built (refactor):**
+  - `src/shared/config/read-positive-int-config.ts` (new):
+    `readPositiveIntConfig(configService, name)`, the former
+    `celebrity-threshold.ts` function moved as-is. Replaces all 4 copies
+    from the spec 09 Part 3 tech-debt note: `RateLimitGuard`
+    (`RATE_LIMIT_POSTS_MAX`, `RATE_LIMIT_POSTS_WINDOW_SECONDS`),
+    `celebrity-threshold.ts` (`CELEBRITY_FOLLOWER_THRESHOLD`) and
+    `FanoutConsumer` (`FEED_FANOUT_CONCURRENCY`), `SearchService`
+    (`SEARCH_INDEXER_CONCURRENCY`) and `KafkaService`
+    (`CONSUMER_LAG_WARNING_THRESHOLD`). Same `getOrThrow` read, same
+    `{name} must be a positive integer, got "{value}"` error, same
+    refusal to boot; each call site reads its variables in the same order
+    as before.
+  - `src/feed/map-with-concurrency.ts` and its spec moved unchanged to
+    `src/shared/`.
+  - `celebrity-threshold.ts` keeps only `readCelebrityFollowerThreshold`
+    and `celebrityPostsKey`.
+  - `code-standards.md` "General principles" gained the `src/shared/` rule.
+  - No test changes: the existing invalid-config tests at each call site
+    (rate-limit guard, fan-out consumer, search service, kafka service)
+    already pin the error message through the shared function.
+- **Deviations from spec:** None.
+
 ## Deferred decisions log
 
 Tracks decisions explicitly deferred from a context file to a later feature

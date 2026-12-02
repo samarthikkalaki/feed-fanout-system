@@ -1,6 +1,7 @@
 import { CanActivate, ExecutionContext, HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { RedisService } from '../../redis/redis.service.js';
+import { readPositiveIntConfig } from '../../shared/config/read-positive-int-config.js';
 
 type RateLimitDecision = { allowed: true } | { allowed: false; retryAfterSeconds: number };
 
@@ -18,11 +19,8 @@ export class RateLimitGuard implements CanActivate {
     private readonly redis: RedisService,
     configService: ConfigService,
   ) {
-    this.maxPosts = parsePositiveInt(configService.getOrThrow<string>('RATE_LIMIT_POSTS_MAX'), 'RATE_LIMIT_POSTS_MAX');
-    this.windowSeconds = parsePositiveInt(
-      configService.getOrThrow<string>('RATE_LIMIT_POSTS_WINDOW_SECONDS'),
-      'RATE_LIMIT_POSTS_WINDOW_SECONDS',
-    );
+    this.maxPosts = readPositiveIntConfig(configService, 'RATE_LIMIT_POSTS_MAX');
+    this.windowSeconds = readPositiveIntConfig(configService, 'RATE_LIMIT_POSTS_WINDOW_SECONDS');
   }
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -75,12 +73,4 @@ export class RateLimitGuard implements CanActivate {
     // least 1 second rather than "try again in 0 seconds".
     return { allowed: false, retryAfterSeconds: Math.max(ttl, 1) };
   }
-}
-
-function parsePositiveInt(value: string, name: string): number {
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed < 1) {
-    throw new Error(`${name} must be a positive integer, got "${value}"`);
-  }
-  return parsed;
 }

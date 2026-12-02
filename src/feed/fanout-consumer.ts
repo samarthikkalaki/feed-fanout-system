@@ -5,8 +5,9 @@ import { KafkaService } from '../kafka/kafka.service.js';
 import { ResilientProcessor } from '../kafka/resilient-processor.js';
 import { RedisService } from '../redis/redis.service.js';
 import { UsersService } from '../users/users.service.js';
-import { celebrityPostsKey, readCelebrityFollowerThreshold, readPositiveIntConfig } from './celebrity-threshold.js';
-import { mapSettledWithConcurrency } from './map-with-concurrency.js';
+import { readPositiveIntConfig } from '../shared/config/read-positive-int-config.js';
+import { mapSettledWithConcurrency } from '../shared/map-with-concurrency.js';
+import { celebrityPostsKey, readCelebrityFollowerThreshold } from './celebrity-threshold.js';
 
 const POST_CREATED_TOPIC = 'post.created';
 const FEED_FANOUT_CONSUMER_GROUP = 'feed-fanout-consumer';
