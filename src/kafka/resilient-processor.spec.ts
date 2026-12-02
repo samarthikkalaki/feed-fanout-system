@@ -1,12 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RedisService } from '../redis/redis.service.js';
 import { ConsumedMessage, KafkaService } from './kafka.service.js';
-import { ResilienceOptions, ResilientProcessor } from './resilient-processor.js';
+import {
+  ResilienceOptions,
+  ResilientProcessor,
+} from './resilient-processor.js';
 
 type Event = { postId: string };
 
 function createKafkaMock() {
-  return { publish: vi.fn().mockResolvedValue(undefined) } as unknown as KafkaService;
+  return {
+    publish: vi.fn().mockResolvedValue(undefined),
+  } as unknown as KafkaService;
 }
 
 function createRedisMock() {
@@ -40,7 +45,9 @@ describe('ResilientProcessor', () => {
     kafka = createKafkaMock();
     redis = createRedisMock();
     processor = new ResilientProcessor(kafka, redis);
-    handler = vi.fn<(event: Event) => Promise<void>>().mockResolvedValue(undefined);
+    handler = vi
+      .fn<(event: Event) => Promise<void>>()
+      .mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -69,33 +76,51 @@ describe('ResilientProcessor', () => {
     it('sets the key with a 24h TTL only after the handler succeeds', async () => {
       const order: string[] = [];
       handler.mockImplementation(async () => void order.push('handler'));
-      vi.mocked(redis.setWithExpiry).mockImplementation(async () => void order.push('set'));
+      vi.mocked(redis.setWithExpiry).mockImplementation(
+        async () => void order.push('set'),
+      );
 
       await run();
 
-      expect(redis.setWithExpiry).toHaveBeenCalledWith('processed:feed-fanout:post-1', '1', 86400);
+      expect(redis.setWithExpiry).toHaveBeenCalledWith(
+        'processed:feed-fanout:post-1',
+        '1',
+        86400,
+      );
       expect(order).toEqual(['handler', 'set']);
     });
 
     it('skips an already-processed message without calling the handler, and logs the skip', async () => {
       vi.mocked(redis.get).mockResolvedValue('1');
-      const logSpy = vi.spyOn((processor as unknown as { logger: { log: unknown } }).logger as never, 'log');
+      const logSpy = vi.spyOn(
+        (processor as unknown as { logger: { log: unknown } }).logger as never,
+        'log',
+      );
 
       await expect(run()).resolves.toBeUndefined();
 
       expect(handler).not.toHaveBeenCalled();
       expect(redis.setWithExpiry).not.toHaveBeenCalled();
-      expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('Skipping post-1: already processed'));
+      expect(logSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Skipping post-1: already processed'),
+      );
     });
 
     it('fails open when the idempotency check errors: processes anyway and warns', async () => {
-      vi.mocked(redis.get).mockRejectedValue(new Error('Stream isn\'t writeable'));
-      const warnSpy = vi.spyOn((processor as unknown as { logger: { warn: unknown } }).logger as never, 'warn');
+      vi.mocked(redis.get).mockRejectedValue(
+        new Error("Stream isn't writeable"),
+      );
+      const warnSpy = vi.spyOn(
+        (processor as unknown as { logger: { warn: unknown } }).logger as never,
+        'warn',
+      );
 
       await expect(run()).resolves.toBeUndefined();
 
       expect(handler).toHaveBeenCalledTimes(1);
-      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Idempotency check for post-1 failed'));
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Idempotency check for post-1 failed'),
+      );
     });
 
     it('does not fail the message if the key cannot be set after success', async () => {
@@ -110,7 +135,9 @@ describe('ResilientProcessor', () => {
 
   describe('retry', () => {
     it('retries a failed handler and stops as soon as it succeeds', async () => {
-      handler.mockRejectedValueOnce(new Error('boom')).mockResolvedValueOnce(undefined);
+      handler
+        .mockRejectedValueOnce(new Error('boom'))
+        .mockResolvedValueOnce(undefined);
 
       await run();
 
@@ -121,7 +148,11 @@ describe('ResilientProcessor', () => {
 
     it('waits 500ms, 1s, then 2s between the 4 attempts', async () => {
       handler.mockRejectedValue(new Error('boom'));
-      const promise = processor.processWithResilience(validMessage, handler, options);
+      const promise = processor.processWithResilience(
+        validMessage,
+        handler,
+        options,
+      );
 
       await vi.advanceTimersByTimeAsync(0);
       expect(handler).toHaveBeenCalledTimes(1);
@@ -150,7 +181,10 @@ describe('ResilientProcessor', () => {
     it('heartbeats before every retry attempt, after its backoff', async () => {
       const heartbeat = vi.fn().mockResolvedValue(undefined);
       handler.mockRejectedValue(new Error('boom'));
-      const promise = processor.processWithResilience(validMessage, handler, { ...options, heartbeat });
+      const promise = processor.processWithResilience(validMessage, handler, {
+        ...options,
+        heartbeat,
+      });
 
       await vi.advanceTimersByTimeAsync(0);
       expect(heartbeat).not.toHaveBeenCalled();
@@ -168,7 +202,10 @@ describe('ResilientProcessor', () => {
 
     it('does not heartbeat when the first attempt succeeds (KafkaService heartbeats between messages)', async () => {
       const heartbeat = vi.fn().mockResolvedValue(undefined);
-      const promise = processor.processWithResilience(validMessage, handler, { ...options, heartbeat });
+      const promise = processor.processWithResilience(validMessage, handler, {
+        ...options,
+        heartbeat,
+      });
       await vi.runAllTimersAsync();
       await promise;
 
@@ -176,16 +213,28 @@ describe('ResilientProcessor', () => {
     });
 
     it('keeps retrying when a heartbeat fails, and warns', async () => {
-      const heartbeat = vi.fn().mockRejectedValue(new Error('The group is rebalancing'));
-      const warnSpy = vi.spyOn((processor as unknown as { logger: { warn: unknown } }).logger as never, 'warn');
-      handler.mockRejectedValueOnce(new Error('boom')).mockResolvedValueOnce(undefined);
+      const heartbeat = vi
+        .fn()
+        .mockRejectedValue(new Error('The group is rebalancing'));
+      const warnSpy = vi.spyOn(
+        (processor as unknown as { logger: { warn: unknown } }).logger as never,
+        'warn',
+      );
+      handler
+        .mockRejectedValueOnce(new Error('boom'))
+        .mockResolvedValueOnce(undefined);
 
-      const promise = processor.processWithResilience(validMessage, handler, { ...options, heartbeat });
+      const promise = processor.processWithResilience(validMessage, handler, {
+        ...options,
+        heartbeat,
+      });
       await vi.runAllTimersAsync();
       await expect(promise).resolves.toBeUndefined();
 
       expect(handler).toHaveBeenCalledTimes(2);
-      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Heartbeat while retrying post-1 failed'));
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Heartbeat while retrying post-1 failed'),
+      );
     });
   });
 
@@ -229,16 +278,27 @@ describe('ResilientProcessor', () => {
       ['invalid JSON', messageWith('{not json'), '{not json'],
       ['a null value', messageWith(null), null],
       ['a non-object payload', messageWith('42'), '42'],
-      ['a payload without the id', messageWith(JSON.stringify({ authorId: 'a' })), '{"authorId":"a"}'],
-    ])('sends a message with %s straight to the DLQ, without retries or calling the handler', async (_label, message, raw) => {
-      await expect(run(message)).resolves.toBeUndefined();
+      [
+        'a payload without the id',
+        messageWith(JSON.stringify({ authorId: 'a' })),
+        '{"authorId":"a"}',
+      ],
+    ])(
+      'sends a message with %s straight to the DLQ, without retries or calling the handler',
+      async (_label, message, raw) => {
+        await expect(run(message)).resolves.toBeUndefined();
 
-      expect(handler).not.toHaveBeenCalled();
-      expect(redis.get).not.toHaveBeenCalled();
-      expect(kafka.publish).toHaveBeenCalledWith(
-        'post.created.dlq',
-        expect.objectContaining({ originalPayload: raw, retryCount: 0, sourceOffset: '42' }),
-      );
-    });
+        expect(handler).not.toHaveBeenCalled();
+        expect(redis.get).not.toHaveBeenCalled();
+        expect(kafka.publish).toHaveBeenCalledWith(
+          'post.created.dlq',
+          expect.objectContaining({
+            originalPayload: raw,
+            retryCount: 0,
+            sourceOffset: '42',
+          }),
+        );
+      },
+    );
   });
 });

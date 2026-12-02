@@ -7,7 +7,9 @@ import { readPositiveIntConfig } from '../shared/config/read-positive-int-config
 // (read side) so both always agree on who counts as a celebrity.
 export const CELEBRITY_FOLLOWER_THRESHOLD_ENV = 'CELEBRITY_FOLLOWER_THRESHOLD';
 
-export function readCelebrityFollowerThreshold(configService: ConfigService): number {
+export function readCelebrityFollowerThreshold(
+  configService: ConfigService,
+): number {
   return readPositiveIntConfig(configService, CELEBRITY_FOLLOWER_THRESHOLD_ENV);
 }
 

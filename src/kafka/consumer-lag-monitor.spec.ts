@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Admin } from 'kafkajs';
-import { ConsumerLagMonitor, LAG_CHECK_INITIAL_DELAY_MS, LAG_CHECK_INTERVAL_MS } from './consumer-lag-monitor.js';
+import {
+  ConsumerLagMonitor,
+  LAG_CHECK_INITIAL_DELAY_MS,
+  LAG_CHECK_INTERVAL_MS,
+} from './consumer-lag-monitor.js';
 
 function createAdminMock() {
   return {
@@ -12,9 +16,20 @@ function createAdminMock() {
 }
 
 // Topic at `high` on partition 0; group committed at `committed` ('-1' = never).
-function setOffsets(admin: ReturnType<typeof createAdminMock>, high: string, committed: string) {
-  admin.fetchTopicOffsets.mockResolvedValue([{ partition: 0, offset: high, high, low: '0' }]);
-  admin.fetchOffsets.mockResolvedValue([{ topic: 'post.created', partitions: [{ partition: 0, offset: committed }] }]);
+function setOffsets(
+  admin: ReturnType<typeof createAdminMock>,
+  high: string,
+  committed: string,
+) {
+  admin.fetchTopicOffsets.mockResolvedValue([
+    { partition: 0, offset: high, high, low: '0' },
+  ]);
+  admin.fetchOffsets.mockResolvedValue([
+    {
+      topic: 'post.created',
+      partitions: [{ partition: 0, offset: committed }],
+    },
+  ]);
 }
 
 describe('ConsumerLagMonitor', () => {
@@ -26,7 +41,10 @@ describe('ConsumerLagMonitor', () => {
     vi.useFakeTimers();
     admin = createAdminMock();
     monitor = new ConsumerLagMonitor(admin as unknown as Admin, 100);
-    warnSpy = vi.spyOn((monitor as unknown as { logger: { warn: unknown } }).logger as never, 'warn');
+    warnSpy = vi.spyOn(
+      (monitor as unknown as { logger: { warn: unknown } }).logger as never,
+      'warn',
+    );
   });
 
   afterEach(async () => {
@@ -38,9 +56,14 @@ describe('ConsumerLagMonitor', () => {
     it('is the latest offset minus the committed offset', async () => {
       setOffsets(admin, '250', '100');
 
-      await expect(monitor.measureLag('feed-fanout-consumer', 'post.created')).resolves.toBe(150);
+      await expect(
+        monitor.measureLag('feed-fanout-consumer', 'post.created'),
+      ).resolves.toBe(150);
       expect(admin.fetchTopicOffsets).toHaveBeenCalledWith('post.created');
-      expect(admin.fetchOffsets).toHaveBeenCalledWith({ groupId: 'feed-fanout-consumer', topics: ['post.created'] });
+      expect(admin.fetchOffsets).toHaveBeenCalledWith({
+        groupId: 'feed-fanout-consumer',
+        topics: ['post.created'],
+      });
     });
 
     it('sums lag across partitions', async () => {
@@ -49,7 +72,13 @@ describe('ConsumerLagMonitor', () => {
         { partition: 1, offset: '30', high: '30', low: '0' },
       ]);
       admin.fetchOffsets.mockResolvedValue([
-        { topic: 'post.created', partitions: [{ partition: 0, offset: '40' }, { partition: 1, offset: '10' }] },
+        {
+          topic: 'post.created',
+          partitions: [
+            { partition: 0, offset: '40' },
+            { partition: 1, offset: '10' },
+          ],
+        },
       ]);
 
       await expect(monitor.measureLag('g', 'post.created')).resolves.toBe(30);
@@ -90,8 +119,12 @@ describe('ConsumerLagMonitor', () => {
 
       await vi.advanceTimersByTimeAsync(LAG_CHECK_INITIAL_DELAY_MS);
 
-      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('feed-fanout-consumer is 500'));
-      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('search-indexer-consumer is 500'));
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('feed-fanout-consumer is 500'),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('search-indexer-consumer is 500'),
+      );
     });
 
     it('connects the admin client once and reuses it', async () => {
@@ -99,7 +132,9 @@ describe('ConsumerLagMonitor', () => {
       setOffsets(admin, '0', '0');
       monitor.start();
 
-      await vi.advanceTimersByTimeAsync(LAG_CHECK_INITIAL_DELAY_MS + 2 * LAG_CHECK_INTERVAL_MS);
+      await vi.advanceTimersByTimeAsync(
+        LAG_CHECK_INITIAL_DELAY_MS + 2 * LAG_CHECK_INTERVAL_MS,
+      );
 
       expect(admin.connect).toHaveBeenCalledTimes(1);
       expect(admin.fetchOffsets).toHaveBeenCalledTimes(3);
@@ -112,7 +147,9 @@ describe('ConsumerLagMonitor', () => {
       monitor.start();
 
       await vi.advanceTimersByTimeAsync(LAG_CHECK_INITIAL_DELAY_MS);
-      expect(warnSpy).toHaveBeenCalledWith('Consumer lag check failed; retrying in 30s: ECONNREFUSED');
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Consumer lag check failed; retrying in 30s: ECONNREFUSED',
+      );
       expect(admin.fetchOffsets).not.toHaveBeenCalled();
 
       await vi.advanceTimersByTimeAsync(LAG_CHECK_INTERVAL_MS);
@@ -136,11 +173,15 @@ describe('ConsumerLagMonitor', () => {
     it('never overlaps checks: the next one is scheduled only after a slow one finishes', async () => {
       monitor.watch('g', 'post.created');
       let finishConnect!: () => void;
-      admin.connect.mockReturnValueOnce(new Promise<void>((resolve) => (finishConnect = resolve)));
+      admin.connect.mockReturnValueOnce(
+        new Promise<void>((resolve) => (finishConnect = resolve)),
+      );
       setOffsets(admin, '0', '0');
       monitor.start();
 
-      await vi.advanceTimersByTimeAsync(LAG_CHECK_INITIAL_DELAY_MS + 3 * LAG_CHECK_INTERVAL_MS);
+      await vi.advanceTimersByTimeAsync(
+        LAG_CHECK_INITIAL_DELAY_MS + 3 * LAG_CHECK_INTERVAL_MS,
+      );
       expect(admin.connect).toHaveBeenCalledTimes(1);
       expect(admin.fetchOffsets).not.toHaveBeenCalled();
 

@@ -1,4 +1,9 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Client, errors, estypes } from '@elastic/elasticsearch';
 
@@ -60,7 +65,10 @@ export class ElasticsearchService implements OnModuleInit, OnModuleDestroy {
         this.logger.log('Connected to Elasticsearch');
         return;
       } catch (error) {
-        this.logger.error('Failed to connect to Elasticsearch; retrying shortly', error);
+        this.logger.error(
+          'Failed to connect to Elasticsearch; retrying shortly',
+          error,
+        );
         await sleep(ELASTICSEARCH_RECONNECT_RETRY_DELAY_MS);
       }
     }
@@ -68,7 +76,11 @@ export class ElasticsearchService implements OnModuleInit, OnModuleDestroy {
 
   // Generic helpers only — what gets indexed, under which id, and what query
   // to run are the calling business module's decisions.
-  async indexDocument(index: string, id: string, document: Record<string, unknown>): Promise<void> {
+  async indexDocument(
+    index: string,
+    id: string,
+    document: Record<string, unknown>,
+  ): Promise<void> {
     await this.client.index({ index, id, document });
   }
 
@@ -80,13 +92,19 @@ export class ElasticsearchService implements OnModuleInit, OnModuleDestroy {
     return this.client.search<T>({ index, query, size });
   }
 
-  async createIndexIfNotExists(index: string, mappings: estypes.MappingTypeMapping): Promise<void> {
+  async createIndexIfNotExists(
+    index: string,
+    mappings: estypes.MappingTypeMapping,
+  ): Promise<void> {
     if (await this.client.indices.exists({ index })) return;
     try {
       await this.client.indices.create({ index, mappings });
     } catch (error) {
       // Lost a creation race with another caller — the index exists, which is all we wanted.
-      if (error instanceof errors.ResponseError && error.body?.error?.type === 'resource_already_exists_exception') {
+      if (
+        error instanceof errors.ResponseError &&
+        error.body?.error?.type === 'resource_already_exists_exception'
+      ) {
         return;
       }
       throw error;

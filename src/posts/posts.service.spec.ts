@@ -97,7 +97,9 @@ describe('PostsService', () => {
       const post = makePost();
       vi.mocked(prisma.user.findUnique).mockResolvedValue(makeUser());
       vi.mocked(prisma.post.create).mockResolvedValue(post);
-      vi.mocked(kafka.publish).mockRejectedValue(new Error('broker unreachable'));
+      vi.mocked(kafka.publish).mockRejectedValue(
+        new Error('broker unreachable'),
+      );
 
       await expect(
         service.createPost({ authorId: 'user-1', content: 'hello world' }),
@@ -116,7 +118,9 @@ describe('PostsService', () => {
     it('throws NotFoundException when missing', async () => {
       vi.mocked(prisma.post.findUnique).mockResolvedValue(null);
 
-      await expect(service.findById('missing')).rejects.toBeInstanceOf(NotFoundException);
+      await expect(service.findById('missing')).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
     });
   });
 
@@ -125,7 +129,9 @@ describe('PostsService', () => {
       const posts = [makePost({ id: 'post-1' }), makePost({ id: 'post-2' })];
       vi.mocked(prisma.post.findMany).mockResolvedValue(posts);
 
-      await expect(service.findManyByIds(['post-1', 'post-2'])).resolves.toEqual(posts);
+      await expect(
+        service.findManyByIds(['post-1', 'post-2']),
+      ).resolves.toEqual(posts);
       expect(prisma.post.findMany).toHaveBeenCalledWith({
         where: { id: { in: ['post-1', 'post-2'] } },
       });

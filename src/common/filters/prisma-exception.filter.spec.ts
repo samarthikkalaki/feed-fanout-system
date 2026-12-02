@@ -31,7 +31,11 @@ describe('PrismaExceptionFilter', () => {
 
     expect(applicationRef.reply).toHaveBeenCalledWith(
       response,
-      { message: 'Database is temporarily unavailable', error: 'Service Unavailable', statusCode: 503 },
+      {
+        message: 'Database is temporarily unavailable',
+        error: 'Service Unavailable',
+        statusCode: 503,
+      },
       503,
     );
   });
@@ -40,13 +44,20 @@ describe('PrismaExceptionFilter', () => {
     const applicationRef = createApplicationRef();
     const filter = new PrismaExceptionFilter(applicationRef as never);
     const response = {};
-    const error = new Prisma.PrismaClientInitializationError('Can\'t reach database server', '7.10.0');
+    const error = new Prisma.PrismaClientInitializationError(
+      "Can't reach database server",
+      '7.10.0',
+    );
 
     filter.catch(error, createHost(response));
 
     expect(applicationRef.reply).toHaveBeenCalledWith(
       response,
-      { message: 'Database is temporarily unavailable', error: 'Service Unavailable', statusCode: 503 },
+      {
+        message: 'Database is temporarily unavailable',
+        error: 'Service Unavailable',
+        statusCode: 503,
+      },
       503,
     );
   });
@@ -55,10 +66,13 @@ describe('PrismaExceptionFilter', () => {
     const applicationRef = createApplicationRef();
     const filter = new PrismaExceptionFilter(applicationRef as never);
     const response = {};
-    const error = new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
-      code: 'P2002',
-      clientVersion: '7.10.0',
-    });
+    const error = new Prisma.PrismaClientKnownRequestError(
+      'Unique constraint failed',
+      {
+        code: 'P2002',
+        clientVersion: '7.10.0',
+      },
+    );
 
     filter.catch(error, createHost(response));
 

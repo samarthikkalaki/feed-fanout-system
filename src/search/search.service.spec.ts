@@ -1,9 +1,15 @@
-import { InternalServerErrorException, NotFoundException } from '@nestjs/common';
+import {
+  InternalServerErrorException,
+  NotFoundException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ElasticsearchService } from '../elasticsearch/elasticsearch.service.js';
 import { ConsumedMessage, KafkaService } from '../kafka/kafka.service.js';
-import { ResilienceOptions, ResilientProcessor } from '../kafka/resilient-processor.js';
+import {
+  ResilienceOptions,
+  ResilientProcessor,
+} from '../kafka/resilient-processor.js';
 import { PostsService } from '../posts/posts.service.js';
 import { SearchService } from './search.service.js';
 
@@ -22,8 +28,10 @@ function createKafkaMock() {
 function createResilienceMock() {
   return {
     processWithResilience: vi.fn(
-      async (message: ConsumedMessage, handlerFn: (payload: PostCreatedEvent) => Promise<void>) =>
-        handlerFn(JSON.parse(message.value!) as PostCreatedEvent),
+      async (
+        message: ConsumedMessage,
+        handlerFn: (payload: PostCreatedEvent) => Promise<void>,
+      ) => handlerFn(JSON.parse(message.value!) as PostCreatedEvent),
     ),
   } as unknown as ResilientProcessor;
 }
@@ -59,13 +67,20 @@ describe('SearchService', () => {
     await service.onModuleInit();
     const onMessage = vi.mocked(kafka.subscribe).mock.calls.at(-1)![2];
     await onMessage(
-      { topic: 'post.created', partition: 0, offset: '7', value: JSON.stringify(payload) },
+      {
+        topic: 'post.created',
+        partition: 0,
+        offset: '7',
+        value: JSON.stringify(payload),
+      },
       { heartbeat: vi.fn() },
     );
   }
 
   function createConfigMock(concurrency = '10') {
-    return { getOrThrow: vi.fn().mockReturnValue(concurrency) } as unknown as ConfigService;
+    return {
+      getOrThrow: vi.fn().mockReturnValue(concurrency),
+    } as unknown as ConfigService;
   }
 
   beforeEach(() => {
@@ -73,7 +88,13 @@ describe('SearchService', () => {
     resilience = createResilienceMock();
     elasticsearch = createElasticsearchMock();
     posts = createPostsMock();
-    service = new SearchService(kafka, resilience, elasticsearch, posts, createConfigMock());
+    service = new SearchService(
+      kafka,
+      resilience,
+      elasticsearch,
+      posts,
+      createConfigMock(),
+    );
     vi.mocked(posts.findById).mockResolvedValue({
       id: 'post-1',
       authorId: 'author-1',
@@ -86,7 +107,11 @@ describe('SearchService', () => {
     it('subscribes to post.created with its own consumer group, separate from feed-fanout-consumer', async () => {
       await service.onModuleInit();
 
-      expect(kafka.subscribe).toHaveBeenCalledWith('search-indexer-consumer', 'post.created', expect.any(Function));
+      expect(kafka.subscribe).toHaveBeenCalledWith(
+        'search-indexer-consumer',
+        'post.created',
+        expect.any(Function),
+      );
     });
 
     it('routes every message through processWithResilience as search-indexer, with its own DLQ and postId as the idempotency id', async () => {
@@ -105,29 +130,51 @@ describe('SearchService', () => {
       const onMessage = vi.mocked(kafka.subscribe).mock.calls[0][2];
       const heartbeat = vi.fn();
 
-      await onMessage({ topic: 'post.created', partition: 0, offset: '7', value: JSON.stringify(event) }, { heartbeat });
+      await onMessage(
+        {
+          topic: 'post.created',
+          partition: 0,
+          offset: '7',
+          value: JSON.stringify(event),
+        },
+        { heartbeat },
+      );
 
       const options = vi.mocked(resilience.processWithResilience).mock
         .calls[0][2] as ResilienceOptions<PostCreatedEvent>;
       expect(options.heartbeat).toBe(heartbeat);
     });
 
-    it.each(['0', 'abc'])('refuses to construct with an invalid SEARCH_INDEXER_CONCURRENCY (%s)', (value) => {
-      expect(() => new SearchService(kafka, resilience, elasticsearch, posts, createConfigMock(value))).toThrow(
-        'SEARCH_INDEXER_CONCURRENCY must be a positive integer',
-      );
-    });
+    it.each(['0', 'abc'])(
+      'refuses to construct with an invalid SEARCH_INDEXER_CONCURRENCY (%s)',
+      (value) => {
+        expect(
+          () =>
+            new SearchService(
+              kafka,
+              resilience,
+              elasticsearch,
+              posts,
+              createConfigMock(value),
+            ),
+        ).toThrow('SEARCH_INDEXER_CONCURRENCY must be a positive integer');
+      },
+    );
 
     it('fetches the post and indexes it under its postId as the document id', async () => {
       await deliver(event);
 
       expect(posts.findById).toHaveBeenCalledWith('post-1');
-      expect(elasticsearch.indexDocument).toHaveBeenCalledWith('posts', 'post-1', {
-        postId: 'post-1',
-        authorId: 'author-1',
-        content: 'hello world',
-        createdAt: '2026-09-17T12:00:00.000Z',
-      });
+      expect(elasticsearch.indexDocument).toHaveBeenCalledWith(
+        'posts',
+        'post-1',
+        {
+          postId: 'post-1',
+          authorId: 'author-1',
+          content: 'hello world',
+          createdAt: '2026-09-17T12:00:00.000Z',
+        },
+      );
     });
 
     it('re-delivering the same event indexes under the same document id (idempotent overwrite)', async () => {
@@ -145,18 +192,23 @@ describe('SearchService', () => {
       await deliver(event);
 
       expect(elasticsearch.createIndexIfNotExists).toHaveBeenCalledTimes(1);
-      expect(elasticsearch.createIndexIfNotExists).toHaveBeenCalledWith('posts', {
-        properties: {
-          postId: { type: 'keyword' },
-          authorId: { type: 'keyword' },
-          content: { type: 'text' },
-          createdAt: { type: 'date' },
+      expect(elasticsearch.createIndexIfNotExists).toHaveBeenCalledWith(
+        'posts',
+        {
+          properties: {
+            postId: { type: 'keyword' },
+            authorId: { type: 'keyword' },
+            content: { type: 'text' },
+            createdAt: { type: 'date' },
+          },
         },
-      });
+      );
     });
 
     it('retries index creation on the next attempt if it failed', async () => {
-      vi.mocked(elasticsearch.createIndexIfNotExists).mockRejectedValueOnce(new Error('ECONNREFUSED'));
+      vi.mocked(elasticsearch.createIndexIfNotExists).mockRejectedValueOnce(
+        new Error('ECONNREFUSED'),
+      );
 
       await expect(deliver(event)).rejects.toThrow('ECONNREFUSED');
       expect(elasticsearch.indexDocument).not.toHaveBeenCalled();
@@ -166,13 +218,17 @@ describe('SearchService', () => {
     });
 
     it('throws an Elasticsearch indexing failure, so the message is retried', async () => {
-      vi.mocked(elasticsearch.indexDocument).mockRejectedValue(new Error('ECONNREFUSED'));
+      vi.mocked(elasticsearch.indexDocument).mockRejectedValue(
+        new Error('ECONNREFUSED'),
+      );
 
       await expect(deliver(event)).rejects.toThrow('ECONNREFUSED');
     });
 
     it('throws a failed post lookup without indexing', async () => {
-      vi.mocked(posts.findById).mockRejectedValue(new NotFoundException('Post post-1 not found'));
+      vi.mocked(posts.findById).mockRejectedValue(
+        new NotFoundException('Post post-1 not found'),
+      );
 
       await expect(deliver(event)).rejects.toBeInstanceOf(NotFoundException);
 
@@ -201,7 +257,11 @@ describe('SearchService', () => {
 
       await service.search('hello', 20);
 
-      expect(elasticsearch.search).toHaveBeenCalledWith('posts', { match: { content: 'hello' } }, 20);
+      expect(elasticsearch.search).toHaveBeenCalledWith(
+        'posts',
+        { match: { content: 'hello' } },
+        20,
+      );
     });
 
     it('returns hits in Elasticsearch order, in the spec response shape', async () => {
@@ -236,17 +296,28 @@ describe('SearchService', () => {
     });
 
     it('logs and surfaces an Elasticsearch failure as a 500', async () => {
-      vi.mocked(elasticsearch.search).mockRejectedValue(new Error('ECONNREFUSED'));
-      const errorSpy = vi.spyOn((service as unknown as { logger: { error: unknown } }).logger as never, 'error');
+      vi.mocked(elasticsearch.search).mockRejectedValue(
+        new Error('ECONNREFUSED'),
+      );
+      const errorSpy = vi.spyOn(
+        (service as unknown as { logger: { error: unknown } }).logger as never,
+        'error',
+      );
 
-      await expect(service.search('hello', 20)).rejects.toBeInstanceOf(InternalServerErrorException);
+      await expect(service.search('hello', 20)).rejects.toBeInstanceOf(
+        InternalServerErrorException,
+      );
       expect(errorSpy).toHaveBeenCalled();
     });
 
     it('surfaces an index-creation failure as a 500 too', async () => {
-      vi.mocked(elasticsearch.createIndexIfNotExists).mockRejectedValue(new Error('ECONNREFUSED'));
+      vi.mocked(elasticsearch.createIndexIfNotExists).mockRejectedValue(
+        new Error('ECONNREFUSED'),
+      );
 
-      await expect(service.search('hello', 20)).rejects.toBeInstanceOf(InternalServerErrorException);
+      await expect(service.search('hello', 20)).rejects.toBeInstanceOf(
+        InternalServerErrorException,
+      );
       expect(elasticsearch.search).not.toHaveBeenCalled();
     });
   });

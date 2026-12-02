@@ -1,4 +1,9 @@
-import { ArgumentsHost, Catch, Logger, ServiceUnavailableException } from '@nestjs/common';
+import {
+  ArgumentsHost,
+  Catch,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { BaseExceptionFilter } from '@nestjs/core';
 import { Prisma } from '../../generated/prisma/client.js';
 import { isPrismaConnectionError } from '../../prisma/prisma-connection-error.js';
@@ -11,12 +16,17 @@ import { isPrismaConnectionError } from '../../prisma/prisma-connection-error.js
 // UsersService/FollowsService) never reach this filter — those are caught
 // and re-thrown as an HttpException before the method returns, so this only
 // ever sees what nothing more specific has already handled.
-@Catch(Prisma.PrismaClientKnownRequestError, Prisma.PrismaClientInitializationError)
+@Catch(
+  Prisma.PrismaClientKnownRequestError,
+  Prisma.PrismaClientInitializationError,
+)
 export class PrismaExceptionFilter extends BaseExceptionFilter {
   private readonly logger = new Logger(PrismaExceptionFilter.name);
 
   catch(
-    exception: Prisma.PrismaClientKnownRequestError | Prisma.PrismaClientInitializationError,
+    exception:
+      | Prisma.PrismaClientKnownRequestError
+      | Prisma.PrismaClientInitializationError,
     host: ArgumentsHost,
   ): void {
     if (!isPrismaConnectionError(exception)) {
@@ -28,6 +38,9 @@ export class PrismaExceptionFilter extends BaseExceptionFilter {
     }
 
     this.logger.error('Postgres is unreachable', exception);
-    super.catch(new ServiceUnavailableException('Database is temporarily unavailable'), host);
+    super.catch(
+      new ServiceUnavailableException('Database is temporarily unavailable'),
+      host,
+    );
   }
 }

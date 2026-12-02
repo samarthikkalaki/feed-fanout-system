@@ -1,4 +1,9 @@
-import { Injectable, InternalServerErrorException, Logger, OnModuleInit } from '@nestjs/common';
+import {
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+  OnModuleInit,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ElasticsearchService } from '../elasticsearch/elasticsearch.service.js';
 import { KafkaService } from '../kafka/kafka.service.js';
@@ -52,7 +57,10 @@ export class SearchService implements OnModuleInit {
     private readonly posts: PostsService,
     configService: ConfigService,
   ) {
-    this.indexerConcurrency = readPositiveIntConfig(configService, 'SEARCH_INDEXER_CONCURRENCY');
+    this.indexerConcurrency = readPositiveIntConfig(
+      configService,
+      'SEARCH_INDEXER_CONCURRENCY',
+    );
   }
 
   async onModuleInit(): Promise<void> {
@@ -64,13 +72,20 @@ export class SearchService implements OnModuleInit {
       `search-indexer indexes one post per message, one message at a time ` +
         `(SEARCH_INDEXER_CONCURRENCY=${this.indexerConcurrency})`,
     );
-    await this.kafka.subscribe(SEARCH_INDEXER_CONSUMER_GROUP, POST_CREATED_TOPIC, (message, { heartbeat }) =>
-      this.resilience.processWithResilience<PostCreatedEvent>(message, (event) => this.handlePostCreated(event), {
-        consumerName: SEARCH_INDEXER_CONSUMER_NAME,
-        dlqTopic: SEARCH_INDEXER_DLQ_TOPIC,
-        idempotencyId: (event) => event.postId,
-        heartbeat,
-      }),
+    await this.kafka.subscribe(
+      SEARCH_INDEXER_CONSUMER_GROUP,
+      POST_CREATED_TOPIC,
+      (message, { heartbeat }) =>
+        this.resilience.processWithResilience<PostCreatedEvent>(
+          message,
+          (event) => this.handlePostCreated(event),
+          {
+            consumerName: SEARCH_INDEXER_CONSUMER_NAME,
+            dlqTopic: SEARCH_INDEXER_DLQ_TOPIC,
+            idempotencyId: (event) => event.postId,
+            heartbeat,
+          },
+        ),
     );
   }
 
@@ -97,7 +112,11 @@ export class SearchService implements OnModuleInit {
   async search(q: string, limit: number): Promise<SearchResult[]> {
     try {
       await this.ensurePostsIndex();
-      const response = await this.elasticsearch.search<SearchResult>(POSTS_INDEX, { match: { content: q } }, limit);
+      const response = await this.elasticsearch.search<SearchResult>(
+        POSTS_INDEX,
+        { match: { content: q } },
+        limit,
+      );
       // Elasticsearch returns hits most-relevant first; no custom ranking (MVP).
       return response.hits.hits
         .map((hit) => hit._source)
@@ -123,7 +142,10 @@ export class SearchService implements OnModuleInit {
   // marked done on success, so it is retried on the next call otherwise.
   private async ensurePostsIndex(): Promise<void> {
     if (this.postsIndexReady) return;
-    await this.elasticsearch.createIndexIfNotExists(POSTS_INDEX, POSTS_INDEX_MAPPINGS);
+    await this.elasticsearch.createIndexIfNotExists(
+      POSTS_INDEX,
+      POSTS_INDEX_MAPPINGS,
+    );
     this.postsIndexReady = true;
   }
 }

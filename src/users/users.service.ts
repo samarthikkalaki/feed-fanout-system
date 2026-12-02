@@ -39,7 +39,10 @@ export class UsersService {
 
   // Of the given user ids, returns those whose denormalized followerCount is
   // at least `minFollowers` — one query, no per-user lookups.
-  async findIdsWithMinFollowers(ids: string[], minFollowers: number): Promise<string[]> {
+  async findIdsWithMinFollowers(
+    ids: string[],
+    minFollowers: number,
+  ): Promise<string[]> {
     if (ids.length === 0) {
       return [];
     }

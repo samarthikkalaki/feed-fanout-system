@@ -1413,8 +1413,8 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
 
 #### Part 1 — cleanup
 
-- **Status:** In progress — shared-helper refactor done; formatting pass
-  (Prettier across `src/` and `test/`, its own commit) not yet run.
+- **Status:** Done — committed in two parts: the shared-helper refactor,
+  then the formatting pass on its own.
 - **What was built (refactor):**
   - `src/shared/config/read-positive-int-config.ts` (new):
     `readPositiveIntConfig(configService, name)`, the former
@@ -1436,7 +1436,20 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
   - No test changes: the existing invalid-config tests at each call site
     (rate-limit guard, fan-out consumer, search service, kafka service)
     already pin the error message through the shared function.
-- **Deviations from spec:** None.
+- **What was done (formatting pass):** `prettier --write "src/**/*.ts"`
+  with the existing `.prettierrc` (`singleQuote`, `trailingComma: all`,
+  Prettier's default 80-column width): 36 files reformatted (1286
+  insertions, 402 deletions — mostly lines that had been written to ~120
+  columns, now wrapped at 80). `prettier --check` now passes for `src/`.
+  Checked to be formatting-only: every changed file's TypeScript AST,
+  compared against the previous commit with positions, comments,
+  trailing commas, redundant parentheses and string-quote style ignored,
+  is identical (36 of 36). 183 tests passing, `tsc --noEmit`, `oxlint` and
+  `nest build` clean.
+- **Deviations from spec:** The spec says to run Prettier across `src/`
+  and `test/`; there is no `test/` directory yet, so only `src/` was
+  formatted (approved by the human). The E2E files added in Part 3 are to
+  be written Prettier-clean.
 
 ## Deferred decisions log
 

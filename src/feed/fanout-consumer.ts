@@ -7,7 +7,10 @@ import { RedisService } from '../redis/redis.service.js';
 import { UsersService } from '../users/users.service.js';
 import { readPositiveIntConfig } from '../shared/config/read-positive-int-config.js';
 import { mapSettledWithConcurrency } from '../shared/map-with-concurrency.js';
-import { celebrityPostsKey, readCelebrityFollowerThreshold } from './celebrity-threshold.js';
+import {
+  celebrityPostsKey,
+  readCelebrityFollowerThreshold,
+} from './celebrity-threshold.js';
 
 const POST_CREATED_TOPIC = 'post.created';
 const FEED_FANOUT_CONSUMER_GROUP = 'feed-fanout-consumer';
@@ -37,18 +40,29 @@ export class FanoutConsumer implements OnModuleInit {
     private readonly redis: RedisService,
     configService: ConfigService,
   ) {
-    this.celebrityFollowerThreshold = readCelebrityFollowerThreshold(configService);
-    this.fanoutConcurrency = readPositiveIntConfig(configService, 'FEED_FANOUT_CONCURRENCY');
+    this.celebrityFollowerThreshold =
+      readCelebrityFollowerThreshold(configService);
+    this.fanoutConcurrency = readPositiveIntConfig(
+      configService,
+      'FEED_FANOUT_CONCURRENCY',
+    );
   }
 
   async onModuleInit(): Promise<void> {
-    await this.kafka.subscribe(FEED_FANOUT_CONSUMER_GROUP, POST_CREATED_TOPIC, (message, { heartbeat }) =>
-      this.resilience.processWithResilience<PostCreatedEvent>(message, (event) => this.handlePostCreated(event), {
-        consumerName: FEED_FANOUT_CONSUMER_NAME,
-        dlqTopic: FEED_FANOUT_DLQ_TOPIC,
-        idempotencyId: (event) => event.postId,
-        heartbeat,
-      }),
+    await this.kafka.subscribe(
+      FEED_FANOUT_CONSUMER_GROUP,
+      POST_CREATED_TOPIC,
+      (message, { heartbeat }) =>
+        this.resilience.processWithResilience<PostCreatedEvent>(
+          message,
+          (event) => this.handlePostCreated(event),
+          {
+            consumerName: FEED_FANOUT_CONSUMER_NAME,
+            dlqTopic: FEED_FANOUT_DLQ_TOPIC,
+            idempotencyId: (event) => event.postId,
+            heartbeat,
+          },
+        ),
     );
   }
 
@@ -66,7 +80,12 @@ export class FanoutConsumer implements OnModuleInit {
     const author = await this.users.findById(authorId);
 
     if (author.followerCount >= this.celebrityFollowerThreshold) {
-      await this.storeCelebrityPost(postId, authorId, author.followerCount, score);
+      await this.storeCelebrityPost(
+        postId,
+        authorId,
+        author.followerCount,
+        score,
+      );
       return;
     }
 
@@ -76,7 +95,12 @@ export class FanoutConsumer implements OnModuleInit {
   // Fan-out-on-read (spec 09 Part 1): one write instead of one per follower.
   // Followers pick this post up at read time, when FeedService merges this
   // set into their feed.
-  private async storeCelebrityPost(postId: string, authorId: string, followerCount: number, score: number) {
+  private async storeCelebrityPost(
+    postId: string,
+    authorId: string,
+    followerCount: number,
+    score: number,
+  ) {
     const key = celebrityPostsKey(authorId);
     await this.redis.zAdd(key, score, postId);
     this.logger.log(
@@ -85,21 +109,32 @@ export class FanoutConsumer implements OnModuleInit {
     );
   }
 
-  private async fanOutToFollowers(postId: string, authorId: string, score: number): Promise<void> {
+  private async fanOutToFollowers(
+    postId: string,
+    authorId: string,
+    score: number,
+  ): Promise<void> {
     const followerIds = await this.follows.getFollowerIds(authorId);
 
     // At most fanoutConcurrency writes in flight, however many followers. One
     // failed write doesn't stop the rest (each is logged), but the message as
     // a whole fails afterwards so it gets retried.
-    const results = await mapSettledWithConcurrency(followerIds, this.fanoutConcurrency, (followerId) =>
-      this.redis.zAdd(`feed:${followerId}`, score, postId),
+    const results = await mapSettledWithConcurrency(
+      followerIds,
+      this.fanoutConcurrency,
+      (followerId) => this.redis.zAdd(`feed:${followerId}`, score, postId),
     );
     results.forEach((result, index) => {
       if (result.status === 'rejected') {
-        this.logger.error(`Failed to write post ${postId} to feed:${followerIds[index]}`, result.reason);
+        this.logger.error(
+          `Failed to write post ${postId} to feed:${followerIds[index]}`,
+          result.reason,
+        );
       }
     });
-    const fannedOutCount = results.filter((result) => result.status === 'fulfilled').length;
+    const fannedOutCount = results.filter(
+      (result) => result.status === 'fulfilled',
+    ).length;
 
     if (fannedOutCount < followerIds.length) {
       throw new Error(

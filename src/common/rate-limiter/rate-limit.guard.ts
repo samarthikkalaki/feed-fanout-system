@@ -1,9 +1,17 @@
-import { CanActivate, ExecutionContext, HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
+import {
+  CanActivate,
+  ExecutionContext,
+  HttpException,
+  HttpStatus,
+  Injectable,
+  Logger,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { RedisService } from '../../redis/redis.service.js';
 import { readPositiveIntConfig } from '../../shared/config/read-positive-int-config.js';
 
-type RateLimitDecision = { allowed: true } | { allowed: false; retryAfterSeconds: number };
+type RateLimitDecision =
+  { allowed: true } | { allowed: false; retryAfterSeconds: number };
 
 // Fixed-window counter per user (spec 08): INCR the user's key on every
 // request, set its EXPIRE on the first increment of a window (atomically with
@@ -19,15 +27,23 @@ export class RateLimitGuard implements CanActivate {
     private readonly redis: RedisService,
     configService: ConfigService,
   ) {
-    this.maxPosts = readPositiveIntConfig(configService, 'RATE_LIMIT_POSTS_MAX');
-    this.windowSeconds = readPositiveIntConfig(configService, 'RATE_LIMIT_POSTS_WINDOW_SECONDS');
+    this.maxPosts = readPositiveIntConfig(
+      configService,
+      'RATE_LIMIT_POSTS_MAX',
+    );
+    this.windowSeconds = readPositiveIntConfig(
+      configService,
+      'RATE_LIMIT_POSTS_WINDOW_SECONDS',
+    );
   }
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     // Guards run before ValidationPipe, so the body is still unvalidated here.
     // A missing/non-string authorId is let through untouched — ValidationPipe
     // rejects it with a 400 right after, and there's no user to count against.
-    const request = context.switchToHttp().getRequest<{ body?: { authorId?: unknown } }>();
+    const request = context
+      .switchToHttp()
+      .getRequest<{ body?: { authorId?: unknown } }>();
     const userId = request.body?.authorId;
     if (typeof userId !== 'string' || userId.length === 0) {
       return true;
@@ -40,7 +56,10 @@ export class RateLimitGuard implements CanActivate {
       // Fail open: the limiter protects fan-out load, it must not become a
       // single point of failure that blocks legitimate posts while Redis is
       // down (same principle as the Kafka publish failure in spec 04).
-      this.logger.warn(`Rate limit check failed for user ${userId}; allowing request through`, error);
+      this.logger.warn(
+        `Rate limit check failed for user ${userId}; allowing request through`,
+        error,
+      );
       return true;
     }
 
@@ -48,7 +67,9 @@ export class RateLimitGuard implements CanActivate {
       return true;
     }
 
-    this.logger.warn(`Rate limit hit for user ${userId}; retry in ${decision.retryAfterSeconds}s`);
+    this.logger.warn(
+      `Rate limit hit for user ${userId}; retry in ${decision.retryAfterSeconds}s`,
+    );
     throw new HttpException(
       `Rate limit exceeded: at most ${this.maxPosts} posts per ${this.windowSeconds} seconds. ` +
         `Try again in ${decision.retryAfterSeconds} seconds.`,

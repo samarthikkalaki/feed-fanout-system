@@ -71,7 +71,9 @@ export class ResilientProcessor {
     const parsed = this.parse(message, options);
     if (!parsed.ok) {
       // Retrying can't fix a malformed message, so it goes straight to the DLQ.
-      this.logger.error(`[${consumerName}] Malformed message at offset ${message.offset}: ${parsed.reason}`);
+      this.logger.error(
+        `[${consumerName}] Malformed message at offset ${message.offset}: ${parsed.reason}`,
+      );
       await this.deadLetter(message, message.value, parsed.reason, 0, options);
       return;
     }
@@ -79,7 +81,9 @@ export class ResilientProcessor {
     const idempotencyKey = `processed:${consumerName}:${id}`;
 
     if (await this.alreadyProcessed(idempotencyKey, consumerName, id)) {
-      this.logger.log(`[${consumerName}] Skipping ${id}: already processed (${idempotencyKey} is set)`);
+      this.logger.log(
+        `[${consumerName}] Skipping ${id}: already processed (${idempotencyKey} is set)`,
+      );
       return;
     }
 
@@ -110,7 +114,13 @@ export class ResilientProcessor {
       lastError,
     );
     // No idempotency key is set: a later manual replay is processed normally.
-    await this.deadLetter(message, payload, errorMessageOf(lastError), RETRY_BACKOFF_MS.length, options);
+    await this.deadLetter(
+      message,
+      payload,
+      errorMessageOf(lastError),
+      RETRY_BACKOFF_MS.length,
+      options,
+    );
   }
 
   private parse<T>(
@@ -142,19 +152,28 @@ export class ResilientProcessor {
   // the normal way. If the partition did move, the new owner may process the
   // same message again; the idempotency key (or the writes' own idempotency)
   // covers that.
-  private async heartbeat<T>(options: ResilienceOptions<T>, id: string): Promise<void> {
+  private async heartbeat<T>(
+    options: ResilienceOptions<T>,
+    id: string,
+  ): Promise<void> {
     if (!options.heartbeat) return;
     try {
       await options.heartbeat();
     } catch (error) {
-      this.logger.warn(`[${options.consumerName}] Heartbeat while retrying ${id} failed: ${errorMessageOf(error)}`);
+      this.logger.warn(
+        `[${options.consumerName}] Heartbeat while retrying ${id} failed: ${errorMessageOf(error)}`,
+      );
     }
   }
 
   // Fails open: if Redis can't be read, process anyway. The consumers' writes
   // are idempotent themselves (sorted-set members, Elasticsearch doc id =
   // postId), so the worst case is redundant work, not duplicate data.
-  private async alreadyProcessed(key: string, consumerName: string, id: string): Promise<boolean> {
+  private async alreadyProcessed(
+    key: string,
+    consumerName: string,
+    id: string,
+  ): Promise<boolean> {
     try {
       return (await this.redis.get(key)) !== null;
     } catch (error) {
@@ -167,7 +186,11 @@ export class ResilientProcessor {
 
   // The work already succeeded; failing to record it only means a redelivery
   // would redo it (harmlessly), so this logs rather than failing the message.
-  private async markProcessed(key: string, consumerName: string, id: string): Promise<void> {
+  private async markProcessed(
+    key: string,
+    consumerName: string,
+    id: string,
+  ): Promise<void> {
     try {
       await this.redis.setWithExpiry(key, '1', IDEMPOTENCY_KEY_TTL_SECONDS);
     } catch (error) {

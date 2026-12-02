@@ -1,10 +1,17 @@
-import { Injectable, InternalServerErrorException, Logger } from '@nestjs/common';
+import {
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { FollowsService } from '../follows/follows.service.js';
 import { PostsService } from '../posts/posts.service.js';
 import { RedisService } from '../redis/redis.service.js';
 import { UsersService } from '../users/users.service.js';
-import { celebrityPostsKey, readCelebrityFollowerThreshold } from './celebrity-threshold.js';
+import {
+  celebrityPostsKey,
+  readCelebrityFollowerThreshold,
+} from './celebrity-threshold.js';
 
 export interface FeedItem {
   postId: string;
@@ -25,23 +32,35 @@ export class FeedService {
     private readonly posts: PostsService,
     configService: ConfigService,
   ) {
-    this.celebrityFollowerThreshold = readCelebrityFollowerThreshold(configService);
+    this.celebrityFollowerThreshold =
+      readCelebrityFollowerThreshold(configService);
   }
 
-  async getFeed(userId: string, limit: number, offset: number): Promise<FeedItem[]> {
+  async getFeed(
+    userId: string,
+    limit: number,
+    offset: number,
+  ): Promise<FeedItem[]> {
     // Throws NotFoundException if userId doesn't exist.
     await this.users.findById(userId);
 
     // Postgres errors here propagate as-is: a connectivity failure becomes a
     // 503 via the global PrismaExceptionFilter, same as every other endpoint.
     const followingIds = await this.follows.getFollowingIds(userId);
-    const celebrityIds = await this.users.findIdsWithMinFollowers(followingIds, this.celebrityFollowerThreshold);
+    const celebrityIds = await this.users.findIdsWithMinFollowers(
+      followingIds,
+      this.celebrityFollowerThreshold,
+    );
 
     let postIds: string[];
     try {
       postIds =
         celebrityIds.length === 0
-          ? await this.redis.zRevRange(`feed:${userId}`, offset, offset + limit - 1)
+          ? await this.redis.zRevRange(
+              `feed:${userId}`,
+              offset,
+              offset + limit - 1,
+            )
           : await this.readMergedPostIds(userId, celebrityIds, limit, offset);
     } catch (error) {
       this.logger.error(`Failed to read feed for user ${userId}`, error);
@@ -81,7 +100,9 @@ export class FeedService {
   ): Promise<string[]> {
     const window = offset + limit;
     const sources = [`feed:${userId}`, ...celebrityIds.map(celebrityPostsKey)];
-    const results = await Promise.all(sources.map((key) => this.redis.zRevRangeWithScores(key, 0, window - 1)));
+    const results = await Promise.all(
+      sources.map((key) => this.redis.zRevRangeWithScores(key, 0, window - 1)),
+    );
 
     // A post lives in exactly one place by design, but the merge dedupes by
     // postId anyway so a stray duplicate can never appear twice in a page.

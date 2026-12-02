@@ -24,7 +24,9 @@ function createFollowsMock() {
 const CELEBRITY_THRESHOLD = 100;
 
 function createConfigMock() {
-  return { getOrThrow: vi.fn().mockReturnValue(String(CELEBRITY_THRESHOLD)) } as unknown as ConfigService;
+  return {
+    getOrThrow: vi.fn().mockReturnValue(String(CELEBRITY_THRESHOLD)),
+  } as unknown as ConfigService;
 }
 
 function createRedisMock() {
@@ -41,7 +43,13 @@ function createPostsMock() {
 }
 
 function makeUser(overrides: Partial<User> = {}): User {
-  return { id: 'user-1', username: 'alice', followerCount: 0, createdAt: new Date(), ...overrides };
+  return {
+    id: 'user-1',
+    username: 'alice',
+    followerCount: 0,
+    createdAt: new Date(),
+    ...overrides,
+  };
 }
 
 function makePost(overrides: Partial<Post> = {}): Post {
@@ -74,9 +82,13 @@ describe('FeedService', () => {
   });
 
   it('throws NotFoundException when userId does not exist', async () => {
-    vi.mocked(users.findById).mockRejectedValue(new NotFoundException('User missing not found'));
+    vi.mocked(users.findById).mockRejectedValue(
+      new NotFoundException('User missing not found'),
+    );
 
-    await expect(service.getFeed('missing', 20, 0)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.getFeed('missing', 20, 0)).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
     expect(redis.zRevRange).not.toHaveBeenCalled();
   });
 
@@ -103,8 +115,14 @@ describe('FeedService', () => {
     // Deliberately returned in the opposite order to prove FeedService
     // re-orders rather than trusting Postgres's return order.
     vi.mocked(posts.findManyByIds).mockResolvedValue([
-      makePost({ id: 'post-1', createdAt: new Date('2026-01-01T00:00:00.000Z') }),
-      makePost({ id: 'post-2', createdAt: new Date('2026-01-02T00:00:00.000Z') }),
+      makePost({
+        id: 'post-1',
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      }),
+      makePost({
+        id: 'post-2',
+        createdAt: new Date('2026-01-02T00:00:00.000Z'),
+      }),
     ]);
 
     await expect(service.getFeed('user-1', 20, 0)).resolves.toEqual([
@@ -126,10 +144,17 @@ describe('FeedService', () => {
   it('drops a post ID with no matching Postgres record instead of throwing', async () => {
     vi.mocked(users.findById).mockResolvedValue(makeUser());
     vi.mocked(redis.zRevRange).mockResolvedValue(['post-1', 'post-deleted']);
-    vi.mocked(posts.findManyByIds).mockResolvedValue([makePost({ id: 'post-1' })]);
+    vi.mocked(posts.findManyByIds).mockResolvedValue([
+      makePost({ id: 'post-1' }),
+    ]);
 
     await expect(service.getFeed('user-1', 20, 0)).resolves.toEqual([
-      { postId: 'post-1', authorId: 'author-1', content: 'hello', createdAt: '2026-01-01T00:00:00.000Z' },
+      {
+        postId: 'post-1',
+        authorId: 'author-1',
+        content: 'hello',
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
     ]);
   });
 
@@ -137,7 +162,9 @@ describe('FeedService', () => {
     vi.mocked(users.findById).mockResolvedValue(makeUser());
     vi.mocked(redis.zRevRange).mockRejectedValue(new Error('connection reset'));
 
-    await expect(service.getFeed('user-1', 20, 0)).rejects.toThrow('Failed to read feed');
+    await expect(service.getFeed('user-1', 20, 0)).rejects.toThrow(
+      'Failed to read feed',
+    );
     expect(posts.findManyByIds).not.toHaveBeenCalled();
   });
 
@@ -151,8 +178,9 @@ describe('FeedService', () => {
     }
 
     function scoresByKey(map: Record<string, Array<[string, number]>>) {
-      vi.mocked(redis.zRevRangeWithScores).mockImplementation(async (key: string) =>
-        (map[key] ?? []).map(([member, score]) => ({ member, score })),
+      vi.mocked(redis.zRevRangeWithScores).mockImplementation(
+        async (key: string) =>
+          (map[key] ?? []).map(([member, score]) => ({ member, score })),
       );
     }
 
@@ -162,18 +190,30 @@ describe('FeedService', () => {
     });
 
     it('filters followees to celebrities using the configured threshold', async () => {
-      vi.mocked(follows.getFollowingIds).mockResolvedValue(['normal-1', 'celeb-1']);
+      vi.mocked(follows.getFollowingIds).mockResolvedValue([
+        'normal-1',
+        'celeb-1',
+      ]);
       vi.mocked(redis.zRevRange).mockResolvedValue([]);
 
       await service.getFeed('user-1', 20, 0);
 
       expect(follows.getFollowingIds).toHaveBeenCalledWith('user-1');
-      expect(users.findIdsWithMinFollowers).toHaveBeenCalledWith(['normal-1', 'celeb-1'], CELEBRITY_THRESHOLD);
+      expect(users.findIdsWithMinFollowers).toHaveBeenCalledWith(
+        ['normal-1', 'celeb-1'],
+        CELEBRITY_THRESHOLD,
+      );
     });
 
     it('merges celebrity posts with fanned-out posts, newest first', async () => {
-      vi.mocked(follows.getFollowingIds).mockResolvedValue(['celeb-1', 'celeb-2']);
-      vi.mocked(users.findIdsWithMinFollowers).mockResolvedValue(['celeb-1', 'celeb-2']);
+      vi.mocked(follows.getFollowingIds).mockResolvedValue([
+        'celeb-1',
+        'celeb-2',
+      ]);
+      vi.mocked(users.findIdsWithMinFollowers).mockResolvedValue([
+        'celeb-1',
+        'celeb-2',
+      ]);
       scoresByKey({
         'feed:user-1': [
           ['normal-c', 50],
@@ -188,7 +228,13 @@ describe('FeedService', () => {
 
       const feed = await service.getFeed('user-1', 20, 0);
 
-      expect(feed.map((item) => item.postId)).toEqual(['celeb2-a', 'normal-c', 'celeb1-b', 'normal-a', 'celeb1-a']);
+      expect(feed.map((item) => item.postId)).toEqual([
+        'celeb2-a',
+        'normal-c',
+        'celeb1-b',
+        'normal-a',
+        'celeb1-a',
+      ]);
       expect(redis.zRevRange).not.toHaveBeenCalled();
     });
 
@@ -208,8 +254,16 @@ describe('FeedService', () => {
 
       const feed = await service.getFeed('user-1', 2, 1);
 
-      expect(redis.zRevRangeWithScores).toHaveBeenCalledWith('feed:user-1', 0, 2);
-      expect(redis.zRevRangeWithScores).toHaveBeenCalledWith('celebrity_posts:celeb-1', 0, 2);
+      expect(redis.zRevRangeWithScores).toHaveBeenCalledWith(
+        'feed:user-1',
+        0,
+        2,
+      );
+      expect(redis.zRevRangeWithScores).toHaveBeenCalledWith(
+        'celebrity_posts:celeb-1',
+        0,
+        2,
+      );
       // Merged order: n4, c3, n2, c1 → offset 1, limit 2.
       expect(feed.map((item) => item.postId)).toEqual(['c3', 'n2']);
     });
@@ -233,9 +287,13 @@ describe('FeedService', () => {
     it('surfaces a celebrity-set read failure as a 500', async () => {
       vi.mocked(follows.getFollowingIds).mockResolvedValue(['celeb-1']);
       vi.mocked(users.findIdsWithMinFollowers).mockResolvedValue(['celeb-1']);
-      vi.mocked(redis.zRevRangeWithScores).mockRejectedValue(new Error('connection reset'));
+      vi.mocked(redis.zRevRangeWithScores).mockRejectedValue(
+        new Error('connection reset'),
+      );
 
-      await expect(service.getFeed('user-1', 20, 0)).rejects.toThrow('Failed to read feed');
+      await expect(service.getFeed('user-1', 20, 0)).rejects.toThrow(
+        'Failed to read feed',
+      );
       expect(posts.findManyByIds).not.toHaveBeenCalled();
     });
 

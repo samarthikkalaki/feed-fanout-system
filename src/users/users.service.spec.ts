@@ -34,8 +34,12 @@ describe('UsersService', () => {
     it('creates and returns the user', async () => {
       vi.mocked(prisma.user.create).mockResolvedValue(user);
 
-      await expect(service.createUser({ username: 'alice' })).resolves.toEqual(user);
-      expect(prisma.user.create).toHaveBeenCalledWith({ data: { username: 'alice' } });
+      await expect(service.createUser({ username: 'alice' })).resolves.toEqual(
+        user,
+      );
+      expect(prisma.user.create).toHaveBeenCalledWith({
+        data: { username: 'alice' },
+      });
     });
 
     it('throws BadRequestException on duplicate username', async () => {
@@ -46,9 +50,9 @@ describe('UsersService', () => {
         }),
       );
 
-      await expect(service.createUser({ username: 'alice' })).rejects.toBeInstanceOf(
-        BadRequestException,
-      );
+      await expect(
+        service.createUser({ username: 'alice' }),
+      ).rejects.toBeInstanceOf(BadRequestException);
     });
   });
 
@@ -62,24 +66,35 @@ describe('UsersService', () => {
     it('throws NotFoundException when missing', async () => {
       vi.mocked(prisma.user.findUnique).mockResolvedValue(null);
 
-      await expect(service.findById('missing')).rejects.toBeInstanceOf(NotFoundException);
+      await expect(service.findById('missing')).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
     });
   });
 
   describe('findIdsWithMinFollowers', () => {
     it('queries only the given ids at or above the follower threshold, in one query', async () => {
-      vi.mocked(prisma.user.findMany).mockResolvedValue([{ id: 'celeb-1' }] as User[]);
+      vi.mocked(prisma.user.findMany).mockResolvedValue([
+        { id: 'celeb-1' },
+      ] as User[]);
 
-      await expect(service.findIdsWithMinFollowers(['celeb-1', 'normal-1'], 100)).resolves.toEqual(['celeb-1']);
+      await expect(
+        service.findIdsWithMinFollowers(['celeb-1', 'normal-1'], 100),
+      ).resolves.toEqual(['celeb-1']);
       expect(prisma.user.findMany).toHaveBeenCalledTimes(1);
       expect(prisma.user.findMany).toHaveBeenCalledWith({
-        where: { id: { in: ['celeb-1', 'normal-1'] }, followerCount: { gte: 100 } },
+        where: {
+          id: { in: ['celeb-1', 'normal-1'] },
+          followerCount: { gte: 100 },
+        },
         select: { id: true },
       });
     });
 
     it('returns [] without querying when given no ids', async () => {
-      await expect(service.findIdsWithMinFollowers([], 100)).resolves.toEqual([]);
+      await expect(service.findIdsWithMinFollowers([], 100)).resolves.toEqual(
+        [],
+      );
       expect(prisma.user.findMany).not.toHaveBeenCalled();
     });
   });

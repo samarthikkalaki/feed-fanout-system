@@ -95,7 +95,10 @@ describe('ElasticsearchService', () => {
 
   it('logs success once ping resolves', async () => {
     const service = new ElasticsearchService(createConfigMock());
-    const logSpy = vi.spyOn((service as unknown as { logger: { log: unknown } }).logger as never, 'log');
+    const logSpy = vi.spyOn(
+      (service as unknown as { logger: { log: unknown } }).logger as never,
+      'log',
+    );
 
     service.onModuleInit();
     await vi.advanceTimersByTimeAsync(0);
@@ -106,12 +109,18 @@ describe('ElasticsearchService', () => {
   it('logs connection errors without throwing', async () => {
     mockClient.ping.mockRejectedValue(new Error('ECONNREFUSED'));
     const service = new ElasticsearchService(createConfigMock());
-    const errorSpy = vi.spyOn((service as unknown as { logger: { error: unknown } }).logger as never, 'error');
+    const errorSpy = vi.spyOn(
+      (service as unknown as { logger: { error: unknown } }).logger as never,
+      'error',
+    );
 
     service.onModuleInit();
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(errorSpy).toHaveBeenCalledWith('Failed to connect to Elasticsearch; retrying shortly', expect.any(Error));
+    expect(errorSpy).toHaveBeenCalledWith(
+      'Failed to connect to Elasticsearch; retrying shortly',
+      expect.any(Error),
+    );
   });
 
   it('stops retrying once onModuleDestroy has been called', async () => {
@@ -193,14 +202,18 @@ describe('ElasticsearchService', () => {
       );
       const service = new ElasticsearchService(createConfigMock());
 
-      await expect(service.createIndexIfNotExists('posts', mappings)).resolves.toBeUndefined();
+      await expect(
+        service.createIndexIfNotExists('posts', mappings),
+      ).resolves.toBeUndefined();
     });
 
     it('rethrows any other creation failure', async () => {
       mockClient.indices.create.mockRejectedValue(new Error('ECONNREFUSED'));
       const service = new ElasticsearchService(createConfigMock());
 
-      await expect(service.createIndexIfNotExists('posts', mappings)).rejects.toThrow('ECONNREFUSED');
+      await expect(
+        service.createIndexIfNotExists('posts', mappings),
+      ).rejects.toThrow('ECONNREFUSED');
     });
   });
 });

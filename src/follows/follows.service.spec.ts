@@ -48,12 +48,15 @@ describe('FollowsService', () => {
     });
 
     it('throws NotFoundException when followerId does not exist', async () => {
-      vi.mocked(prisma.user.findUnique).mockResolvedValueOnce(null).mockResolvedValueOnce(
-        makeUser({ id: 'following-1' }),
-      );
+      vi.mocked(prisma.user.findUnique)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(makeUser({ id: 'following-1' }));
 
       await expect(
-        service.createFollow({ followerId: 'follower-1', followingId: 'following-1' }),
+        service.createFollow({
+          followerId: 'follower-1',
+          followingId: 'following-1',
+        }),
       ).rejects.toBeInstanceOf(NotFoundException);
     });
 
@@ -63,7 +66,10 @@ describe('FollowsService', () => {
         .mockResolvedValueOnce(null);
 
       await expect(
-        service.createFollow({ followerId: 'follower-1', followingId: 'following-1' }),
+        service.createFollow({
+          followerId: 'follower-1',
+          followingId: 'following-1',
+        }),
       ).rejects.toBeInstanceOf(NotFoundException);
     });
 
@@ -71,10 +77,16 @@ describe('FollowsService', () => {
       vi.mocked(prisma.user.findUnique)
         .mockResolvedValueOnce(makeUser({ id: 'follower-1' }))
         .mockResolvedValueOnce(makeUser({ id: 'following-1' }));
-      vi.mocked(prisma.$transaction).mockResolvedValue([follow, makeUser({ id: 'following-1' })]);
+      vi.mocked(prisma.$transaction).mockResolvedValue([
+        follow,
+        makeUser({ id: 'following-1' }),
+      ]);
 
       await expect(
-        service.createFollow({ followerId: 'follower-1', followingId: 'following-1' }),
+        service.createFollow({
+          followerId: 'follower-1',
+          followingId: 'following-1',
+        }),
       ).resolves.toEqual(follow);
       expect(prisma.$transaction).toHaveBeenCalledTimes(1);
     });
@@ -91,7 +103,10 @@ describe('FollowsService', () => {
       );
 
       await expect(
-        service.createFollow({ followerId: 'follower-1', followingId: 'following-1' }),
+        service.createFollow({
+          followerId: 'follower-1',
+          followingId: 'following-1',
+        }),
       ).rejects.toBeInstanceOf(BadRequestException);
     });
   });
@@ -103,7 +118,10 @@ describe('FollowsService', () => {
         { followerId: 'b' },
       ] as Follow[]);
 
-      await expect(service.getFollowerIds('user-1')).resolves.toEqual(['a', 'b']);
+      await expect(service.getFollowerIds('user-1')).resolves.toEqual([
+        'a',
+        'b',
+      ]);
       expect(prisma.follow.findMany).toHaveBeenCalledWith({
         where: { followingId: 'user-1' },
         select: { followerId: true },
@@ -116,7 +134,10 @@ describe('FollowsService', () => {
         { followingId: 'd' },
       ] as Follow[]);
 
-      await expect(service.getFollowingIds('user-1')).resolves.toEqual(['c', 'd']);
+      await expect(service.getFollowingIds('user-1')).resolves.toEqual([
+        'c',
+        'd',
+      ]);
       expect(prisma.follow.findMany).toHaveBeenCalledWith({
         where: { followerId: 'user-1' },
         select: { followingId: true },
@@ -140,18 +161,18 @@ describe('FollowsService', () => {
         { followerId: 'a', followingId: 'b' },
         { followerId: 'a', followingId: 'c' },
       ];
-      vi.mocked(prisma.follow.findMany).mockImplementation(
-        (async (args: { where: { followingId?: string; followerId?: string } }) => {
-          if (args.where.followingId !== undefined) {
-            return graph
-              .filter((row) => row.followingId === args.where.followingId)
-              .map((row) => ({ followerId: row.followerId }));
-          }
+      vi.mocked(prisma.follow.findMany).mockImplementation((async (args: {
+        where: { followingId?: string; followerId?: string };
+      }) => {
+        if (args.where.followingId !== undefined) {
           return graph
-            .filter((row) => row.followerId === args.where.followerId)
-            .map((row) => ({ followingId: row.followingId }));
-        }) as unknown as typeof prisma.follow.findMany,
-      );
+            .filter((row) => row.followingId === args.where.followingId)
+            .map((row) => ({ followerId: row.followerId }));
+        }
+        return graph
+          .filter((row) => row.followerId === args.where.followerId)
+          .map((row) => ({ followingId: row.followingId }));
+      }) as unknown as typeof prisma.follow.findMany);
 
       await expect(service.getFollowerIds('b')).resolves.toEqual(['a']);
       await expect(service.getFollowingIds('b')).resolves.toEqual([]);
@@ -164,7 +185,9 @@ describe('FollowsService', () => {
 
   describe('getFollowers', () => {
     it('returns follower count and ids', async () => {
-      vi.mocked(prisma.user.findUnique).mockResolvedValue(makeUser({ followerCount: 2 }));
+      vi.mocked(prisma.user.findUnique).mockResolvedValue(
+        makeUser({ followerCount: 2 }),
+      );
       vi.mocked(prisma.follow.findMany).mockResolvedValue([
         { followerId: 'a' },
         { followerId: 'b' },
@@ -179,7 +202,9 @@ describe('FollowsService', () => {
     it('throws NotFoundException when the user does not exist', async () => {
       vi.mocked(prisma.user.findUnique).mockResolvedValue(null);
 
-      await expect(service.getFollowers('missing')).rejects.toBeInstanceOf(NotFoundException);
+      await expect(service.getFollowers('missing')).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
     });
   });
 });

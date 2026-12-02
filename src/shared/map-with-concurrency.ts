@@ -8,7 +8,9 @@ export async function mapSettledWithConcurrency<T, R>(
   fn: (item: T) => Promise<R>,
 ): Promise<PromiseSettledResult<R>[]> {
   if (!Number.isInteger(limit) || limit < 1) {
-    throw new Error(`concurrency limit must be a positive integer, got ${limit}`);
+    throw new Error(
+      `concurrency limit must be a positive integer, got ${limit}`,
+    );
   }
 
   const results: PromiseSettledResult<R>[] = [];
@@ -27,6 +29,8 @@ export async function mapSettledWithConcurrency<T, R>(
     }
   }
 
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()));
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, () => worker()),
+  );
   return results;
 }

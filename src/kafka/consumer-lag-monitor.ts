@@ -92,10 +92,9 @@ export class ConsumerLagMonitor {
       this.admin.fetchOffsets({ groupId, topics: [topic] }),
     ]);
     const committedByPartition = new Map(
-      (groupOffsets.find((entry) => entry.topic === topic)?.partitions ?? []).map(({ partition, offset }) => [
-        partition,
-        Number(offset),
-      ]),
+      (
+        groupOffsets.find((entry) => entry.topic === topic)?.partitions ?? []
+      ).map(({ partition, offset }) => [partition, Number(offset)]),
     );
 
     let lag = 0;
@@ -116,7 +115,9 @@ export class ConsumerLagMonitor {
     try {
       await this.admin.disconnect();
     } catch (error) {
-      this.logger.warn(`Failed to disconnect the lag-check admin client: ${errorMessageOf(error)}`);
+      this.logger.warn(
+        `Failed to disconnect the lag-check admin client: ${errorMessageOf(error)}`,
+      );
     }
   }
 }

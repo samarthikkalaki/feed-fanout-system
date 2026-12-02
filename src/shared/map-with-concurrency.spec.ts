@@ -26,7 +26,11 @@ function controllableTask() {
     await new Promise((resolve) => setImmediate(resolve));
   }
 
-  return { fn, releaseOne, stats: () => ({ inFlight, peak, started: [...started] }) };
+  return {
+    fn,
+    releaseOne,
+    stats: () => ({ inFlight, peak, started: [...started] }),
+  };
 }
 
 async function flush() {
@@ -56,10 +60,14 @@ describe('mapSettledWithConcurrency', () => {
   });
 
   it('returns every outcome in input order, including rejections, without stopping early', async () => {
-    const results = await mapSettledWithConcurrency([1, -2, 3], 2, async (item) => {
-      if (item < 0) throw new Error(`bad ${item}`);
-      return item * 10;
-    });
+    const results = await mapSettledWithConcurrency(
+      [1, -2, 3],
+      2,
+      async (item) => {
+        if (item < 0) throw new Error(`bad ${item}`);
+        return item * 10;
+      },
+    );
 
     expect(results).toEqual([
       { status: 'fulfilled', value: 10 },
@@ -81,12 +89,14 @@ describe('mapSettledWithConcurrency', () => {
   });
 
   it('resolves to [] for no items', async () => {
-    await expect(mapSettledWithConcurrency([], 3, async () => 1)).resolves.toEqual([]);
+    await expect(
+      mapSettledWithConcurrency([], 3, async () => 1),
+    ).resolves.toEqual([]);
   });
 
   it.each([0, -1, 1.5])('rejects an invalid limit (%s)', async (limit) => {
-    await expect(mapSettledWithConcurrency([1], limit, async () => 1)).rejects.toThrow(
-      'concurrency limit must be a positive integer',
-    );
+    await expect(
+      mapSettledWithConcurrency([1], limit, async () => 1),
+    ).rejects.toThrow('concurrency limit must be a positive integer');
   });
 });

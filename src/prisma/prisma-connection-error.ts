@@ -9,7 +9,12 @@ import { Prisma } from '../generated/prisma/client.js';
 // of Prisma's own P-prefixed codes, confirmed live against this project's
 // @prisma/adapter-pg setup — while a failure during query-engine
 // initialization surfaces as PrismaClientInitializationError instead.
-const CONNECTION_ERROR_CODES = new Set(['ECONNREFUSED', 'ETIMEDOUT', 'ECONNRESET', 'ENOTFOUND']);
+const CONNECTION_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'ECONNRESET',
+  'ENOTFOUND',
+]);
 
 export function isPrismaConnectionError(error: unknown): boolean {
   if (error instanceof Prisma.PrismaClientInitializationError) {

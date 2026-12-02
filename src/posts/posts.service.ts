@@ -22,7 +22,9 @@ export class PostsService {
   ) {}
 
   async createPost(dto: CreatePostDto): Promise<Post> {
-    const author = await this.prisma.user.findUnique({ where: { id: dto.authorId } });
+    const author = await this.prisma.user.findUnique({
+      where: { id: dto.authorId },
+    });
     if (!author) {
       throw new NotFoundException(`User ${dto.authorId} not found`);
     }
@@ -49,7 +51,10 @@ export class PostsService {
     try {
       await this.kafka.publish(POST_CREATED_TOPIC, event);
     } catch (error) {
-      this.logger.error(`Failed to publish post.created event for post ${post.id}`, error);
+      this.logger.error(
+        `Failed to publish post.created event for post ${post.id}`,
+        error,
+      );
     }
   }
 

@@ -1,4 +1,9 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Redis } from 'ioredis';
 
@@ -24,29 +29,37 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
   private readonly client: RedisWithScripts;
 
   constructor(private readonly configService: ConfigService) {
-    this.client = new Redis(this.configService.getOrThrow<string>('REDIS_URL'), {
-      lazyConnect: true,
-      // Fail commands immediately when there's no live connection, instead of
-      // parking them on ioredis's offline queue. By default a command issued
-      // while Redis is down waits until `maxRetriesPerRequest` (20) reconnect
-      // attempts have failed before being rejected — at ioredis's default
-      // backoff (50ms doubling to a 5s cap) that's ~76s, which is how long
-      // GET /feed hung with Redis down. `maxRetriesPerRequest: 0` isn't a
-      // substitute: it only flushes the queue on the *next* reconnect attempt,
-      // so a command could still wait up to a full backoff interval (5s+).
-      // Reconnection itself is unaffected — retryStrategy still retries in the
-      // background; this only changes what a command does while it's waiting.
-      enableOfflineQueue: false,
-    }) as RedisWithScripts;
+    this.client = new Redis(
+      this.configService.getOrThrow<string>('REDIS_URL'),
+      {
+        lazyConnect: true,
+        // Fail commands immediately when there's no live connection, instead of
+        // parking them on ioredis's offline queue. By default a command issued
+        // while Redis is down waits until `maxRetriesPerRequest` (20) reconnect
+        // attempts have failed before being rejected — at ioredis's default
+        // backoff (50ms doubling to a 5s cap) that's ~76s, which is how long
+        // GET /feed hung with Redis down. `maxRetriesPerRequest: 0` isn't a
+        // substitute: it only flushes the queue on the *next* reconnect attempt,
+        // so a command could still wait up to a full backoff interval (5s+).
+        // Reconnection itself is unaffected — retryStrategy still retries in the
+        // background; this only changes what a command does while it's waiting.
+        enableOfflineQueue: false,
+      },
+    ) as RedisWithScripts;
     // defineCommand sends EVALSHA and falls back to EVAL (which also caches
     // the script) when Redis replies NOSCRIPT — e.g. on first use, or after a
     // Redis restart empties the script cache.
-    this.client.defineCommand('incrWithExpiry', { numberOfKeys: 1, lua: INCR_WITH_EXPIRY_LUA });
+    this.client.defineCommand('incrWithExpiry', {
+      numberOfKeys: 1,
+      lua: INCR_WITH_EXPIRY_LUA,
+    });
     // ioredis emits 'error' on every connection-level failure (including
     // each retry while Redis is down); without a listener it falls back to
     // its own unhandled-event console warning instead of this service's
     // Logger.
-    this.client.on('error', (error) => this.logger.error('Redis client error', error));
+    this.client.on('error', (error) =>
+      this.logger.error('Redis client error', error),
+    );
     // 'ready' fires on the first successful connection and again after every
     // automatic reconnect, so one listener covers both cases.
     this.client.on('ready', () => this.logger.log('Connected to Redis'));
@@ -87,7 +100,12 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     stop: number,
   ): Promise<Array<{ member: string; score: number }>> {
     // ioredis returns WITHSCORES results flat: [member1, score1, member2, score2, ...]
-    const flat = await this.client.zrevrange(key, String(start), String(stop), 'WITHSCORES');
+    const flat = await this.client.zrevrange(
+      key,
+      String(start),
+      String(stop),
+      'WITHSCORES',
+    );
     const entries: Array<{ member: string; score: number }> = [];
     for (let i = 0; i < flat.length; i += 2) {
       entries.push({ member: flat[i], score: Number(flat[i + 1]) });
@@ -99,7 +117,11 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     return this.client.get(key);
   }
 
-  async setWithExpiry(key: string, value: string, seconds: number): Promise<void> {
+  async setWithExpiry(
+    key: string,
+    value: string,
+    seconds: number,
+  ): Promise<void> {
     await this.client.set(key, value, 'EX', seconds);
   }
 

@@ -3,7 +3,10 @@ import { ConfigService } from '@nestjs/config';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { FollowsService } from '../follows/follows.service.js';
 import { ConsumedMessage, KafkaService } from '../kafka/kafka.service.js';
-import { ResilienceOptions, ResilientProcessor } from '../kafka/resilient-processor.js';
+import {
+  ResilienceOptions,
+  ResilientProcessor,
+} from '../kafka/resilient-processor.js';
 import { RedisService } from '../redis/redis.service.js';
 import { UsersService } from '../users/users.service.js';
 import { FanoutConsumer } from './fanout-consumer.js';
@@ -26,8 +29,10 @@ function createKafkaMock() {
 function createResilienceMock() {
   return {
     processWithResilience: vi.fn(
-      async (message: ConsumedMessage, handlerFn: (payload: PostCreatedEvent) => Promise<void>) =>
-        handlerFn(JSON.parse(message.value!) as PostCreatedEvent),
+      async (
+        message: ConsumedMessage,
+        handlerFn: (payload: PostCreatedEvent) => Promise<void>,
+      ) => handlerFn(JSON.parse(message.value!) as PostCreatedEvent),
     ),
   } as unknown as ResilientProcessor;
 }
@@ -63,7 +68,12 @@ function createConfigMock(overrides: Record<string, string> = {}) {
 }
 
 function authorWithFollowers(followerCount: number) {
-  return { id: 'author-1', username: 'author', followerCount, createdAt: new Date() };
+  return {
+    id: 'author-1',
+    username: 'author',
+    followerCount,
+    createdAt: new Date(),
+  };
 }
 
 function createRedisMock() {
@@ -95,7 +105,14 @@ describe('FanoutConsumer', () => {
     // Below the threshold by default, so normal fan-out-on-write is exercised
     // unless a test says otherwise.
     vi.mocked(users.findById).mockResolvedValue(authorWithFollowers(2));
-    consumer = new FanoutConsumer(kafka, resilience, follows, users, redis, createConfigMock());
+    consumer = new FanoutConsumer(
+      kafka,
+      resilience,
+      follows,
+      users,
+      redis,
+      createConfigMock(),
+    );
   });
 
   // Delivers an event the way KafkaService.subscribe would: as a raw message
@@ -104,7 +121,12 @@ describe('FanoutConsumer', () => {
     await consumer.onModuleInit();
     const onMessage = vi.mocked(kafka.subscribe).mock.calls[0][2];
     await onMessage(
-      { topic: 'post.created', partition: 0, offset: '7', value: JSON.stringify(payload) },
+      {
+        topic: 'post.created',
+        partition: 0,
+        offset: '7',
+        value: JSON.stringify(payload),
+      },
       { heartbeat: vi.fn() },
     );
   }
@@ -112,7 +134,11 @@ describe('FanoutConsumer', () => {
   it('subscribes to post.created on the feed-fanout-consumer group on module init', async () => {
     await consumer.onModuleInit();
 
-    expect(kafka.subscribe).toHaveBeenCalledWith('feed-fanout-consumer', 'post.created', expect.any(Function));
+    expect(kafka.subscribe).toHaveBeenCalledWith(
+      'feed-fanout-consumer',
+      'post.created',
+      expect.any(Function),
+    );
   });
 
   it('routes every message through processWithResilience as feed-fanout, with post.created.dlq and postId as the idempotency id', async () => {
@@ -121,7 +147,8 @@ describe('FanoutConsumer', () => {
     await deliver(event);
 
     expect(resilience.processWithResilience).toHaveBeenCalledTimes(1);
-    const [message, , options] = vi.mocked(resilience.processWithResilience).mock.calls[0] as [
+    const [message, , options] = vi.mocked(resilience.processWithResilience)
+      .mock.calls[0] as [
       ConsumedMessage,
       unknown,
       ResilienceOptions<PostCreatedEvent>,
@@ -133,15 +160,26 @@ describe('FanoutConsumer', () => {
   });
 
   it('fans out the post to every follower via RedisService.zAdd', async () => {
-    vi.mocked(follows.getFollowerIds).mockResolvedValue(['follower-1', 'follower-2']);
+    vi.mocked(follows.getFollowerIds).mockResolvedValue([
+      'follower-1',
+      'follower-2',
+    ]);
     vi.mocked(redis.zAdd).mockResolvedValue(1);
 
     await deliver(event);
 
     expect(follows.getFollowerIds).toHaveBeenCalledWith('author-1');
     expect(redis.zAdd).toHaveBeenCalledTimes(2);
-    expect(redis.zAdd).toHaveBeenCalledWith('feed:follower-1', new Date(event.createdAt).getTime(), 'post-1');
-    expect(redis.zAdd).toHaveBeenCalledWith('feed:follower-2', new Date(event.createdAt).getTime(), 'post-1');
+    expect(redis.zAdd).toHaveBeenCalledWith(
+      'feed:follower-1',
+      new Date(event.createdAt).getTime(),
+      'post-1',
+    );
+    expect(redis.zAdd).toHaveBeenCalledWith(
+      'feed:follower-2',
+      new Date(event.createdAt).getTime(),
+      'post-1',
+    );
   });
 
   it('produces zero Redis writes for an author with no followers, without throwing', async () => {
@@ -161,49 +199,71 @@ describe('FanoutConsumer', () => {
   });
 
   it('still writes to the remaining followers when one write fails, then throws so the message is retried', async () => {
-    vi.mocked(follows.getFollowerIds).mockResolvedValue(['follower-1', 'follower-2', 'follower-3']);
+    vi.mocked(follows.getFollowerIds).mockResolvedValue([
+      'follower-1',
+      'follower-2',
+      'follower-3',
+    ]);
     vi.mocked(redis.zAdd)
       .mockResolvedValueOnce(1)
       .mockRejectedValueOnce(new Error('redis write failed'))
       .mockResolvedValueOnce(1);
 
-    await expect(deliver(event)).rejects.toThrow('Fan-out of post post-1 incomplete: 1/3 writes failed');
+    await expect(deliver(event)).rejects.toThrow(
+      'Fan-out of post post-1 incomplete: 1/3 writes failed',
+    );
 
     expect(redis.zAdd).toHaveBeenCalledTimes(3);
   });
 
   describe('celebrity threshold (spec 09 Part 1)', () => {
     it('writes a post from an author at the threshold once to celebrity_posts and skips per-follower fan-out', async () => {
-      vi.mocked(users.findById).mockResolvedValue(authorWithFollowers(CELEBRITY_THRESHOLD));
+      vi.mocked(users.findById).mockResolvedValue(
+        authorWithFollowers(CELEBRITY_THRESHOLD),
+      );
       vi.mocked(redis.zAdd).mockResolvedValue(1);
 
       await deliver(event);
 
       expect(follows.getFollowerIds).not.toHaveBeenCalled();
       expect(redis.zAdd).toHaveBeenCalledTimes(1);
-      expect(redis.zAdd).toHaveBeenCalledWith('celebrity_posts:author-1', new Date(event.createdAt).getTime(), 'post-1');
+      expect(redis.zAdd).toHaveBeenCalledWith(
+        'celebrity_posts:author-1',
+        new Date(event.createdAt).getTime(),
+        'post-1',
+      );
     });
 
     it('fans out normally for an author one below the threshold', async () => {
-      vi.mocked(users.findById).mockResolvedValue(authorWithFollowers(CELEBRITY_THRESHOLD - 1));
+      vi.mocked(users.findById).mockResolvedValue(
+        authorWithFollowers(CELEBRITY_THRESHOLD - 1),
+      );
       vi.mocked(follows.getFollowerIds).mockResolvedValue(['follower-1']);
       vi.mocked(redis.zAdd).mockResolvedValue(1);
 
       await deliver(event);
 
       expect(redis.zAdd).toHaveBeenCalledTimes(1);
-      expect(redis.zAdd).toHaveBeenCalledWith('feed:follower-1', new Date(event.createdAt).getTime(), 'post-1');
+      expect(redis.zAdd).toHaveBeenCalledWith(
+        'feed:follower-1',
+        new Date(event.createdAt).getTime(),
+        'post-1',
+      );
     });
 
     it('throws when the celebrity_posts write fails, so the message is retried', async () => {
-      vi.mocked(users.findById).mockResolvedValue(authorWithFollowers(CELEBRITY_THRESHOLD));
+      vi.mocked(users.findById).mockResolvedValue(
+        authorWithFollowers(CELEBRITY_THRESHOLD),
+      );
       vi.mocked(redis.zAdd).mockRejectedValue(new Error('redis down'));
 
       await expect(deliver(event)).rejects.toThrow('redis down');
     });
 
     it('throws when the author lookup fails, without writing to Redis', async () => {
-      vi.mocked(users.findById).mockRejectedValue(new NotFoundException('User author-1 not found'));
+      vi.mocked(users.findById).mockRejectedValue(
+        new NotFoundException('User author-1 not found'),
+      );
 
       await expect(deliver(event)).rejects.toBeInstanceOf(NotFoundException);
 
@@ -211,24 +271,30 @@ describe('FanoutConsumer', () => {
       expect(redis.zAdd).not.toHaveBeenCalled();
     });
 
-    it.each(['0', '-5', '1.5', 'abc'])('refuses to construct with an invalid threshold (%s)', (value) => {
-      expect(
-        () =>
-          new FanoutConsumer(
-            kafka,
-            resilience,
-            follows,
-            users,
-            redis,
-            createConfigMock({ CELEBRITY_FOLLOWER_THRESHOLD: value }),
-          ),
-      ).toThrow('CELEBRITY_FOLLOWER_THRESHOLD must be a positive integer');
-    });
+    it.each(['0', '-5', '1.5', 'abc'])(
+      'refuses to construct with an invalid threshold (%s)',
+      (value) => {
+        expect(
+          () =>
+            new FanoutConsumer(
+              kafka,
+              resilience,
+              follows,
+              users,
+              redis,
+              createConfigMock({ CELEBRITY_FOLLOWER_THRESHOLD: value }),
+            ),
+        ).toThrow('CELEBRITY_FOLLOWER_THRESHOLD must be a positive integer');
+      },
+    );
   });
 
   describe('backpressure (spec 09 Part 3)', () => {
     it('never has more than FEED_FANOUT_CONCURRENCY follower writes in flight', async () => {
-      const followerIds = Array.from({ length: 20 }, (_, index) => `follower-${index}`);
+      const followerIds = Array.from(
+        { length: 20 },
+        (_, index) => `follower-${index}`,
+      );
       vi.mocked(follows.getFollowerIds).mockResolvedValue(followerIds);
       let inFlight = 0;
       let peak = 0;
@@ -252,18 +318,36 @@ describe('FanoutConsumer', () => {
       const onMessage = vi.mocked(kafka.subscribe).mock.calls[0][2];
       const heartbeat = vi.fn();
 
-      await onMessage({ topic: 'post.created', partition: 0, offset: '7', value: JSON.stringify(event) }, { heartbeat });
+      await onMessage(
+        {
+          topic: 'post.created',
+          partition: 0,
+          offset: '7',
+          value: JSON.stringify(event),
+        },
+        { heartbeat },
+      );
 
       const options = vi.mocked(resilience.processWithResilience).mock
         .calls[0][2] as ResilienceOptions<PostCreatedEvent>;
       expect(options.heartbeat).toBe(heartbeat);
     });
 
-    it.each(['0', '-1', 'abc'])('refuses to construct with an invalid FEED_FANOUT_CONCURRENCY (%s)', (value) => {
-      expect(
-        () =>
-          new FanoutConsumer(kafka, resilience, follows, users, redis, createConfigMock({ FEED_FANOUT_CONCURRENCY: value })),
-      ).toThrow('FEED_FANOUT_CONCURRENCY must be a positive integer');
-    });
+    it.each(['0', '-1', 'abc'])(
+      'refuses to construct with an invalid FEED_FANOUT_CONCURRENCY (%s)',
+      (value) => {
+        expect(
+          () =>
+            new FanoutConsumer(
+              kafka,
+              resilience,
+              follows,
+              users,
+              redis,
+              createConfigMock({ FEED_FANOUT_CONCURRENCY: value }),
+            ),
+        ).toThrow('FEED_FANOUT_CONCURRENCY must be a positive integer');
+      },
+    );
   });
 });

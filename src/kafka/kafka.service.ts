@@ -1,6 +1,17 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Consumer, Kafka, logLevel as KafkaLogLevel, LogEntry, Producer } from 'kafkajs';
+import {
+  Consumer,
+  Kafka,
+  logLevel as KafkaLogLevel,
+  LogEntry,
+  Producer,
+} from 'kafkajs';
 import { readPositiveIntConfig } from '../shared/config/read-positive-int-config.js';
 import { ConsumerLagMonitor } from './consumer-lag-monitor.js';
 
@@ -51,7 +62,11 @@ export function kafkaLogCreator() {
 
     const { message, ...extra } = entry.log;
     const prefix = entry.namespace ? `[${entry.namespace}] ` : '';
-    const payload = JSON.stringify({ level: entry.label, ...extra, message: `${prefix}${message}` });
+    const payload = JSON.stringify({
+      level: entry.label,
+      ...extra,
+      message: `${prefix}${message}`,
+    });
 
     switch (entry.level) {
       case KafkaLogLevel.ERROR:
@@ -147,11 +162,16 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
     // KafkaJSNumberOfRetriesExceeded from the client-level retrier, which
     // kafkajs treats as non-retriable regardless of this setting, so it
     // still fails fast.
-    this.producer = this.producerClient.producer({ idempotent: true, retry: { retries: 1 } });
+    this.producer = this.producerClient.producer({
+      idempotent: true,
+      retry: { retries: 1 },
+    });
     // Fires on every successful connect() call, including a later one from
     // the retry loop below, so one listener covers both first-connect and
     // cold-start-recovery logging.
-    this.producer.on(this.producer.events.CONNECT, () => this.logger.log('Connected to Kafka'));
+    this.producer.on(this.producer.events.CONNECT, () =>
+      this.logger.log('Connected to Kafka'),
+    );
 
     // Spec 09 Part 3. The admin client comes from the consumer-side client
     // (kafkajs's default, growing retry), not the producer's retries: 0
@@ -159,7 +179,10 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
     // never delays a request.
     this.lagMonitor = new ConsumerLagMonitor(
       this.consumerClient.admin(),
-      readPositiveIntConfig(this.configService, 'CONSUMER_LAG_WARNING_THRESHOLD'),
+      readPositiveIntConfig(
+        this.configService,
+        'CONSUMER_LAG_WARNING_THRESHOLD',
+      ),
     );
   }
 
@@ -177,7 +200,10 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
         await this.producer.connect();
         return;
       } catch (error) {
-        this.logger.error('Failed to connect to Kafka producer; retrying shortly', error);
+        this.logger.error(
+          'Failed to connect to Kafka producer; retrying shortly',
+          error,
+        );
         await sleep(KAFKA_RECONNECT_RETRY_DELAY_MS);
       }
     }
@@ -190,7 +216,10 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
     await Promise.all(this.consumers.map((consumer) => consumer.disconnect()));
   }
 
-  async publish<T extends Record<string, unknown>>(topic: string, message: T): Promise<void> {
+  async publish<T extends Record<string, unknown>>(
+    topic: string,
+    message: T,
+  ): Promise<void> {
     await this.producer.send({
       topic,
       messages: [{ value: JSON.stringify(message) }],
@@ -230,7 +259,10 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
   async subscribe(
     groupId: string,
     topic: string,
-    onMessage: (message: ConsumedMessage, context: MessageContext) => Promise<void>,
+    onMessage: (
+      message: ConsumedMessage,
+      context: MessageContext,
+    ) => Promise<void>,
   ): Promise<void> {
     const consumer = this.createConsumer(groupId);
     this.consumers.push(consumer);
@@ -246,7 +278,11 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
   // "[ConsumerGroup] Consumer has joined the group" lines, buried among its
   // crash logs. GROUP_JOIN also fires for the first join and for ordinary
   // rebalances, so it only counts as a recovery when a CRASH preceded it.
-  private logRecoveryAfterCrash(consumer: Consumer, groupId: string, topic: string): void {
+  private logRecoveryAfterCrash(
+    consumer: Consumer,
+    groupId: string,
+    topic: string,
+  ): void {
     let crashed = false;
     consumer.on(consumer.events.CRASH, () => {
       crashed = true;
@@ -254,7 +290,9 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
     consumer.on(consumer.events.GROUP_JOIN, () => {
       if (!crashed) return;
       crashed = false;
-      this.logger.log(`Consumer ${groupId} recovered after a crash and rejoined the group for ${topic}`);
+      this.logger.log(
+        `Consumer ${groupId} recovered after a crash and rejoined the group for ${topic}`,
+      );
     });
   }
 
@@ -262,7 +300,10 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
     consumer: Consumer,
     groupId: string,
     topic: string,
-    onMessage: (message: ConsumedMessage, context: MessageContext) => Promise<void>,
+    onMessage: (
+      message: ConsumedMessage,
+      context: MessageContext,
+    ) => Promise<void>,
   ): Promise<void> {
     while (!this.shuttingDown) {
       try {
@@ -272,7 +313,13 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
           // Offsets are resolved per message below, never wholesale at the
           // end of the batch.
           eachBatchAutoResolve: false,
-          eachBatch: async ({ batch, resolveOffset, heartbeat, isRunning, isStale }) => {
+          eachBatch: async ({
+            batch,
+            resolveOffset,
+            heartbeat,
+            isRunning,
+            isStale,
+          }) => {
             for (const message of batch.messages) {
               // Stop cleanly on shutdown or a rebalance (the batch is stale
               // once its partition has been reassigned or seeked).
@@ -294,7 +341,10 @@ export class KafkaService implements OnModuleInit, OnModuleDestroy {
         this.logger.log(`Consumer ${groupId} subscribed to ${topic}`);
         return;
       } catch (error) {
-        this.logger.error(`Failed to start consumer ${groupId} for topic ${topic}; retrying shortly`, error);
+        this.logger.error(
+          `Failed to start consumer ${groupId} for topic ${topic}; retrying shortly`,
+          error,
+        );
         await sleep(KAFKA_RECONNECT_RETRY_DELAY_MS);
       }
     }
