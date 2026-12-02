@@ -1,6 +1,7 @@
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module.js';
 
 async function bootstrap() {
@@ -9,6 +10,23 @@ async function bootstrap() {
   const configService = app.get(ConfigService);
 
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
+
+  // API docs (spec 10 Part 2): Swagger UI at GET /docs, the OpenAPI JSON at
+  // GET /docs-json. Documentation only; no effect on routing or validation.
+  const swaggerConfig = new DocumentBuilder()
+    .setTitle('Feed Fan-Out API')
+    .setDescription(
+      'Backend-only feed fan-out system: users and follows, posts published ' +
+        'to Kafka, per-user Redis feeds with read-time celebrity merge, and ' +
+        'Elasticsearch full-text search.',
+    )
+    .setVersion('1.0')
+    .build();
+  SwaggerModule.setup(
+    'docs',
+    app,
+    SwaggerModule.createDocument(app, swaggerConfig),
+  );
 
   const port = configService.get<string>('PORT') ?? 3000;
   await app.listen(port);

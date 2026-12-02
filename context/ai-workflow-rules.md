@@ -30,6 +30,16 @@
   — the same pause-and-wait behavior applies wherever it comes up, without
   needing to be restated per spec.
 
+## Host applications (hard rule)
+
+- The agent never launches, quits or restarts desktop applications on the
+  human's machine (e.g. Docker Desktop). If one needs to be running, the
+  agent says so and waits for the human to confirm.
+- Once the Docker daemon is running, the agent may start and stop this
+  project's own Compose containers (e.g. `docker compose stop redis`) as
+  part of verification, and must leave the stack as it found it or say
+  what state it left it in.
+
 ## Before writing any code
 
 - Always read `context/project-overview.md`, `context/architecture-context.md`,

@@ -1451,6 +1451,89 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
   formatted (approved by the human). The E2E files added in Part 3 are to
   be written Prettier-clean.
 
+#### Part 2 — API docs (Swagger)
+
+- **Status:** Done
+- **What was built:**
+  - `@nestjs/swagger@^12.1.3` added (approved in the spec; its peers are
+    `@nestjs/common`/`@nestjs/core` ^12, and `@fastify/static` is an
+    optional peer, not installed). `main.ts` builds the document with
+    `DocumentBuilder` and serves Swagger UI at `GET /docs` (and the
+    OpenAPI JSON at `GET /docs-json`, which `SwaggerModule.setup` adds).
+  - Request DTOs: `@ApiProperty`/`@ApiPropertyOptional` added with
+    descriptions, examples, formats and the same bounds the validators
+    enforce (`limit` 1–50 default 20, `offset` ≥ 0 default 0, `content`
+    ≤ 500). Query DTOs are expanded into query params by Swagger, so no
+    `@ApiQuery` is needed. Additions only: the 5 DTO diffs add 59 lines
+    and remove none, and no validation or transform decorator was added.
+  - Response shapes: documentation-only `*ResponseDto` classes next to
+    each module's DTOs (`UserResponseDto`, `FollowResponseDto`,
+    `FollowersResponseDto`, `PostResponseDto`, `FeedItemResponseDto`,
+    `SearchResultResponseDto`), used by
+    `@ApiOkResponse`/`@ApiCreatedResponse`. Each controller method's return
+    type is annotated with its `*ResponseDto` (type-only; services and
+    returned values are unchanged), so `tsc` fails if the code's response
+    shape and the documented one drift apart. Checked by renaming
+    `FeedItemResponseDto.postId` to `id`: `tsc` failed at
+    `feed.controller.ts` (then restored). The check is one-directional: a
+    field removed, renamed or retyped in the code (or added only to the
+    docs) fails, but a new field added only to the code does not.
+    `UserResponseDto`/`PostResponseDto` declare `createdAt` as `Date` (the
+    Prisma type) with an explicit `type: 'string', format: 'date-time'`,
+    so the documented schema stays the JSON ISO string.
+  - `src/shared/swagger/api-error-response.ts` (new): `ApiErrorResponse`
+    (status, description, named examples, a shared error-body schema),
+    `errorBody()` and `ApiPostgresUnavailableResponse()` (the 503).
+  - Each controller method has `@ApiOperation` plus `@ApiParam` for path
+    ids, and its error responses, checked against the code:
+    | Endpoint | Errors |
+    |---|---|
+    | `POST /users` | 400 (validation; duplicate username), 503 |
+    | `GET /users/:id` | 404, 503 |
+    | `POST /follows` | 400 (validation; self-follow; duplicate), 404 (either user), 503 |
+    | `GET /users/:id/followers` | 404, 503 |
+    | `POST /posts` | 400, 404 (author), 429, 503 |
+    | `GET /posts/:id` | 404, 503 |
+    | `GET /feed` | 400, 404, 500 (Redis), 503 |
+    | `GET /search` | 400, 500 (Elasticsearch) |
+    `GET /search` has no 503: it only queries Elasticsearch. The 429 body
+    is `{ statusCode, message }` with no `error` field (the guard throws a
+    plain `HttpException`); this is documented as such. `:id` path params
+    aren't validated: ids are `text` columns, so a malformed id is a 404.
+  - 183 tests passing (unchanged), `tsc --noEmit`, `oxlint`, `nest build`
+    and `prettier --check` on `src/` clean.
+- **Verified live** (built app on port 3001 with
+  `RATE_LIMIT_POSTS_MAX=2 RATE_LIMIT_POSTS_WINDOW_SECONDS=30` inline,
+  `.env` not touched): `GET /docs` → 200; `/docs-json` lists all 8
+  endpoints with the status codes above. No browser was available, so
+  "Try it out" was reproduced by a script that sends the request Swagger
+  UI pre-fills from the documented example (username made unique, real
+  ids swapped in) and compares the real body with the documented schema
+  (same keys, matching types, nothing extra): all 8 success responses
+  match, including `POST /users`, `POST /posts` and `GET /feed`. Every
+  documented error example was then compared with a real response (same
+  keys in the same order, same `statusCode`/`error`, same message, or the
+  same validation messages): 16 cases for 400/404/429; `GET /feed` → 500
+  with Redis stopped; `GET /search` → 500 with Elasticsearch stopped;
+  all 7 Postgres endpoints → 503 with Postgres stopped. One documented
+  example was wrong on the first run and fixed: a blank `q` returns only
+  `q should not be empty` (it is still a string), not also `q must be a
+  string`. The 429 case also confirmed no post was created (A's feed held
+  exactly B's 2 allowed posts).
+- **Deviations from spec:** None. Choices approved by the human: the
+  shared error helper lives in `src/shared/swagger/` (a pure, stateless
+  helper per the Part 1 rule); response shapes are separate
+  documentation-only classes rather than turning `FeedItem`/`SearchResult`
+  into classes, so no service code changed; the return-type annotations
+  above keep them in sync.
+- **Notes:** `swagger-ui-dist` depends on `@scarf/scarf`, an install-time
+  analytics package; npm's `allow-scripts` blocked its postinstall, so it
+  never ran. `package.json` also sets `"scarfSettings": { "enabled": false }`
+  to opt out explicitly. During live verification the agent launched
+  Docker Desktop itself instead of asking; the human has since added the
+  "Host applications" hard rule to `ai-workflow-rules.md`. The Compose
+  stack was left running afterwards.
+
 ## Deferred decisions log
 
 Tracks decisions explicitly deferred from a context file to a later feature
