@@ -1,114 +1,414 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# Feed Fan-Out
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+A backend-only feed fan-out system in the style of Twitter or Instagram:
+users follow each other, post short text, read a personal feed of the people
+they follow, and search all posts. There is no UI; the API is documented with
+Swagger.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+Storing a post is easy. The hard part is getting it into every follower's
+feed without making the write slow, without double-delivering it, and without
+one account with a huge following turning a single post into millions of
+writes. This project is built around those problems:
 
-## Description
+- Posts are accepted synchronously and propagated asynchronously through
+  Kafka.
+- Accounts above a follower threshold (the "celebrity problem") skip
+  per-follower fan-out; their posts are merged into readers' feeds at read
+  time instead.
+- Consumers are idempotent, retry with backoff, and dead-letter what they
+  can't process, and a lag monitor warns when a consumer falls behind.
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+**Stack:** NestJS (TypeScript), PostgreSQL with Prisma, Kafka (kafkajs),
+Redis (ioredis), Elasticsearch.
 
-## Project setup
+## Architecture
 
-```bash
-$ npm install
+```mermaid
+flowchart LR
+    client["Client"]
+
+    subgraph api["NestJS app"]
+        postsApi["POST /posts<br/>rate limited per author"]
+        feedApi["GET /feed"]
+        searchApi["GET /search"]
+        fanout["Fan-out consumer<br/>group feed-fanout-consumer"]
+        indexer["Search indexer<br/>group search-indexer-consumer"]
+    end
+
+    pg[("PostgreSQL<br/>users, follows, posts")]
+    redis[("Redis<br/>feeds, celebrity posts,<br/>rate limits, idempotency keys")]
+    es[("Elasticsearch<br/>posts index")]
+
+    subgraph kafka["Kafka"]
+        topic[["post.created"]]
+        dlqFeed[["post.created.dlq"]]
+        dlqSearch[["post.created.search.dlq"]]
+    end
+
+    client --> postsApi
+    postsApi -->|"1. insert post"| pg
+    postsApi -->|"2. publish event"| topic
+    postsApi -.->|"rate-limit counter"| redis
+
+    topic --> fanout
+    topic --> indexer
+    fanout -->|"author and followers"| pg
+    fanout -->|"ZADD per follower, or to the<br/>author's celebrity set"| redis
+    fanout -.->|"after 3 failed retries"| dlqFeed
+    indexer -->|"post content"| pg
+    indexer -->|"index document"| es
+    indexer -.->|"after 3 failed retries"| dlqSearch
+
+    client --> feedApi
+    feedApi -->|"feed + followed celebrities' posts"| redis
+    feedApi -->|"hydrate posts"| pg
+
+    client --> searchApi
+    searchApi -->|"match query"| es
 ```
 
-## Compile and run the project
+**Write path.** `POST /posts` first passes the per-author rate limiter
+(a counter in Redis). The post is then written to PostgreSQL, the source of
+truth, and a `post.created` event (`postId`, `authorId`, `createdAt`) is
+published to Kafka. The response returns once both are done; fan-out and
+indexing happen later. `POST /users` and `POST /follows` write only to
+PostgreSQL. Every follow increments the followed user's denormalized
+`followerCount` in the same transaction.
+
+**Two consumers.** Two consumer groups read `post.created` independently.
+
+- The fan-out consumer looks up the author and their followers in
+  PostgreSQL and adds the post id to each follower's Redis sorted set
+  `feed:{userId}`, scored by the post's timestamp. If the author is at or
+  above the celebrity threshold, it instead adds the post once to
+  `celebrity_posts:{authorId}`.
+- The search indexer reads the post from PostgreSQL and indexes it into the
+  Elasticsearch `posts` index under its `postId`.
+- Both consumers mark each processed post with an idempotency key in Redis.
+  A message that still fails after three retries goes to that consumer's
+  own dead-letter topic.
+
+**Read paths.** `GET /feed` reads the user's sorted set newest-first,
+merges in recent posts from any celebrity accounts the user follows, and
+hydrates the post ids from PostgreSQL. `GET /search` sends a full-text match
+query to Elasticsearch and returns hits in relevance order.
+
+## Key design decisions
+
+### Fan-out on write, with fan-out on read above a follower threshold
+
+Writing each post id into every follower's feed (fan-out on write) makes
+feed reads a single sorted-set range query. It also makes one post from an
+account with a million followers cost a million writes. So the fan-out
+consumer checks the author's `followerCount` against
+`CELEBRITY_FOLLOWER_THRESHOLD` (10000 in `.env.example`):
+
+- **Below the threshold:** one `ZADD` per follower, into `feed:{followerId}`.
+- **At or above it:** one `ZADD` into `celebrity_posts:{authorId}`, and no
+  per-follower writes.
+
+`GET /feed` finds which of the user's followees are celebrities with a
+single query on the denormalized `followerCount`. If there are none, it
+reads the requested page straight from `feed:{userId}`. Otherwise it reads
+the top `offset + limit` entries from the user's own feed and from each
+followed celebrity's set, merges them by timestamp, removes duplicates, and
+then applies `offset`/`limit` to the merged list. The cost of this read
+grows with `offset` and with the number of celebrities a user follows.
+That's the trade for keeping a celebrity post to a single write.
+
+### Kafka for decoupling, failing open when publishing fails
+
+Post creation never waits for fan-out. The post is committed to PostgreSQL
+first. Publishing `post.created` is a separate step: if it fails, the error
+is logged with the post id and the request still returns 201. The post is
+never rolled back. The producer is idempotent and uses `acks: all`. Its
+retries are kept to a minimum: the producer's Kafka client uses
+`retries: 0` and the producer itself `retries: 1`, the lowest kafkajs
+allows for an idempotent producer. As a result, a Kafka outage makes the
+publish fail in milliseconds instead of stalling `POST /posts` for tens of
+seconds. The consumers use a separate Kafka client with kafkajs's default
+retry, so a broker outage doesn't send them into a rapid restart loop.
+
+The cost of failing open is that such a post is stored but never fanned out
+or indexed (see [Known limitations](#known-limitations)).
+
+### Two independent consumer groups
+
+Fan-out (`feed-fanout-consumer`) and search indexing
+(`search-indexer-consumer`) each have their own consumer group, so each
+tracks its own offsets. Elasticsearch being slow or down holds back only
+the indexer. Fan-out to Redis keeps up, and the reverse holds too. Each
+group also has its own dead-letter topic and its own idempotency keys.
+
+### Idempotency keys, retries and dead-letter topics shared by both consumers
+
+Both consumers process messages through one shared handler in the `kafka`
+module (`ResilientProcessor`):
+
+1. **Parse.** A message that is not valid JSON, or has no `postId`, cannot
+   be fixed by retrying, so it goes straight to the dead-letter topic with
+   `retryCount: 0`.
+2. **Skip duplicates.** If `processed:{consumerName}:{postId}` exists in
+   Redis, the message was already handled and is skipped. Kafka delivers
+   at least once, so redelivery is expected. If Redis can't be reached for
+   this check, the message is processed anyway; the writes themselves are
+   safe to repeat (`ZADD` of the same member, an Elasticsearch document
+   overwritten under the same id).
+3. **Process with retries.** Up to 4 attempts, with 500 ms, 1 s and 2 s of
+   backoff between them, sending a consumer-group heartbeat after each
+   wait.
+4. **On success,** set the idempotency key with a 24-hour TTL.
+5. **After the last retry fails,** publish a record to the consumer's DLQ
+   (`post.created.dlq` or `post.created.search.dlq`). The record contains
+   `originalPayload`, `errorMessage`, `failedAt`, `retryCount`,
+   `consumerName`, `sourceTopic`, `sourcePartition` and `sourceOffset`. No
+   idempotency key is set, so a replay is processed normally. If the DLQ
+   publish itself fails, the offset is not committed and Kafka redelivers
+   the message, so nothing is lost silently.
+
+Replay is manual: republish a DLQ record's `originalPayload` to
+`post.created`.
+
+### Sequential message processing with a bounded write pool
+
+Each consumer handles a batch of messages one at a time, in partition
+order:
+
+- After each message, its offset is marked as processed and a heartbeat is
+  sent.
+- Offsets are committed when the batch ends. Messages processed before a
+  failure or rebalance keep their progress; only a hard crash mid-batch
+  redelivers already-processed messages, which the idempotency keys then
+  skip.
+- Within one message, the fan-out consumer runs its per-follower `ZADD`s
+  through a small worker pool capped at `FEED_FANOUT_CONCURRENCY` (10 in
+  `.env.example`). A post to many followers therefore never opens
+  unbounded concurrent Redis writes. Every write is attempted; if any fail,
+  the whole message is retried, which is safe because re-adding a
+  sorted-set member changes nothing.
+- The search indexer makes one Elasticsearch call per message.
+  `SEARCH_INDEXER_CONCURRENCY` is read and validated, but has no effect
+  today.
+
+A lag monitor checks both groups 10 s after startup and then every 30 s.
+Lag is the topic's high watermark minus the group's committed offset. When
+it exceeds `CONSUMER_LAG_WARNING_THRESHOLD` (100 in `.env.example`), the
+monitor logs a warning.
+
+### Fixed-window rate limiting with an atomic increment-and-expire
+
+`POST /posts` is limited per author: at most `RATE_LIMIT_POSTS_MAX` posts
+per `RATE_LIMIT_POSTS_WINDOW_SECONDS` (5 per 60 s in `.env.example`).
+
+- **Counter:** the key `ratelimit:posts:{authorId}` is incremented by a
+  small Lua script. On the first increment of a window, the same script
+  also sets the key's expiry. Redis runs a script atomically, so a key can
+  never be left without a TTL, which would lock the author out for good.
+- **Over the limit:** the request gets a 429 whose message states the limit
+  and how many seconds are left in the window.
+- **Redis unavailable:** the limiter fails open. The request goes through
+  and a warning is logged, since the limiter protects fan-out load and must
+  not block posting.
+- **Validation order:** the guard runs before request validation. A
+  well-formed but unknown `authorId` therefore still counts against that
+  id's limit before the request returns 404.
+
+A fixed window is the simplest correct counter. Its known cost is listed
+under [Known limitations](#known-limitations).
+
+### Startup resilience: no infrastructure dependency blocks boot
+
+The app boots and serves requests even if Redis, Kafka or Elasticsearch is
+down:
+
+- **Redis, Kafka and Elasticsearch** each connect in the background and
+  keep retrying, logging failures and the eventual successful (re)connection.
+- **PostgreSQL** is different: it's the source of truth. Its connection
+  pool connects lazily on first query, so it doesn't block boot either, but
+  requests that need it fail with a deliberate 503
+  (`Database is temporarily unavailable`) while it's down.
+
+Each request fails fast and clearly when a dependency it needs is down:
+
+- `GET /feed` returns 500 within milliseconds when Redis is down. Commands
+  are not queued while disconnected.
+- `GET /search` returns 500 when Elasticsearch is down. Requests time out
+  after 5 s, with no client retries.
+- `POST /posts` still returns 201 when Kafka or Redis is down, through the
+  publish and rate-limit fail-open paths above.
+
+## Running it locally
+
+### Prerequisites
+
+- Node.js 22.12 or newer, and npm
+- Docker with Docker Compose v2
+- Free local ports 3000 (the app), 5432, 9092, 6379 and 9200
+
+### Steps
 
 ```bash
-# development
-$ npm run start
+# 1. Install dependencies
+npm install
 
-# watch mode
-$ npm run start:dev
+# 2. Create your local environment file
+cp .env.example .env
 
-# production mode
-$ npm run start:prod
+# 3. Start PostgreSQL, Kafka, Redis and Elasticsearch
+docker compose up -d
+
+# 4. Generate the Prisma client (written to src/generated/, which is gitignored)
+npx prisma generate
+
+# 5. Apply the database migrations
+npx prisma migrate deploy
+
+# 6. Start the app in watch mode
+npm run start:dev
 ```
 
-## Run tests
+Notes on the steps:
+
+- Step 2 must come before step 3: `docker-compose.yml` reads the Postgres
+  and Kafka settings from `.env`.
+- `.env.example` holds only local Docker values, such as the Postgres
+  username and password used by the local container. They aren't real
+  secrets, which is why the file is committed and can be used as-is.
+- Elasticsearch and Kafka take up to a minute to become ready after
+  `docker compose up -d`. The app doesn't need to wait for them: it starts
+  immediately and logs `Connected to Kafka` / `Connected to Elasticsearch`
+  once they're reachable.
+- Kafka topics (`post.created` and the two DLQ topics) are created
+  automatically by the broker on first use, with one partition each.
+
+The API listens on `http://localhost:3000`, and the Swagger UI is at
+**http://localhost:3000/docs**. It documents every endpoint's request and
+response shapes and its real error responses, and you can call the API from
+it. The raw OpenAPI document is at `/docs-json`.
+
+### Try it
 
 ```bash
-# unit tests
-$ npm run test
+# Create two users (note the ids in the responses)
+curl -s -X POST localhost:3000/users -H 'content-type: application/json' -d '{"username":"alice"}'
+curl -s -X POST localhost:3000/users -H 'content-type: application/json' -d '{"username":"bob"}'
 
-# e2e tests
-$ npm run test:e2e
+# Alice follows Bob
+curl -s -X POST localhost:3000/follows -H 'content-type: application/json' \
+  -d '{"followerId":"<alice-id>","followingId":"<bob-id>"}'
 
-# test coverage
-$ npm run test:cov
+# Bob posts
+curl -s -X POST localhost:3000/posts -H 'content-type: application/json' \
+  -d '{"authorId":"<bob-id>","content":"Hello from the fan-out pipeline"}'
+
+# A moment later: Alice's feed, and a search
+curl -s "localhost:3000/feed?userId=<alice-id>"
+curl -s "localhost:3000/search?q=pipeline"
 ```
 
-## Deployment
+## Testing
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
-
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+**Unit tests:**
 
 ```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
+npm test
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+- Tested in isolation, with mocked PostgreSQL, Kafka, Redis and
+  Elasticsearch clients:
+  - the business services and both Kafka consumers
+  - the shared retry/DLQ handler and the lag monitor
+  - the rate-limit guard and the Postgres error filter
+  - the Redis, Kafka and Elasticsearch wrappers
+- No running services are needed.
+- Tests live next to the file they test (`*.spec.ts`).
 
-## Observability
+**End-to-end smoke tests:**
 
-In production applications, observability is essential for understanding how your system behaves, detecting issues early, and maintaining reliable performance.
+```bash
+npm run test:e2e
+```
 
-[NestJS Observe](https://observe.nestjs.com) automatically instruments your NestJS application, giving you deep visibility into your system with minimal setup:
+- **Requirements:** the Docker stack running (`docker compose up -d`),
+  migrations applied, and a `.env` file.
+- **What they do:** boot the real application in-process and drive it over
+  HTTP through the main flows:
+  - one user follows another, and the follower count updates
+  - a post appears in the follower's feed
+  - the post is found by search
+  - going over the rate limit returns 429 and creates no post
+- **Repeatable:** each run uses fresh usernames and content, so no
+  database reset is needed. The feed and search steps poll for up to 10
+  seconds rather than sleeping a fixed time. The rate-limit test sets a low
+  limit through environment variables in the test setup.
+- **Stop any running dev server first**, so only one app instance consumes
+  `post.created`. Otherwise this run's posts may be fanned out and indexed
+  by the other process instead.
+- **Known flakiness:** the feed step depends on the test app's Kafka
+  consumers joining their groups within the 10-second poll. When nothing
+  else is in the groups, joining takes about 3 seconds.
+  - **A normal stop is fine.** Stopping the dev server with Ctrl+C (or
+    SIGTERM) runs the app's shutdown hooks, so its consumers leave their
+    groups immediately. The suite also closes its own app cleanly, so
+    back-to-back E2E runs are unaffected.
+  - **An unclean kill isn't.** After `kill -9` or a crash, the old
+    consumers stay in their groups until the broker's 30-second session
+    timeout expires, and the feed step can time out in the meantime. Wait
+    about 30 seconds before running `npm run test:e2e`, or run it again if
+    the feed step times out.
 
-- **Distributed tracing:** Follow requests across services and understand how they flow through your system.
-- **Waterfall analysis:** Visualize request execution and identify slow operations, bottlenecks, and unexpected delays.
-- **Performance analysis:** Analyze application performance in real time and quickly pinpoint areas that need optimization.
-- **Metrics:** Track key application and infrastructure metrics to understand system health and performance trends.
-- **Logging:** Centralize and correlate logs with traces and other telemetry to make debugging easier.
-- **Error tracking:** Detect errors quickly and investigate their root causes with the surrounding context.
-- **SLA monitoring:** Track service-level objectives and identify when your application is approaching or exceeding defined thresholds.
-- **Alarms and alerts:** Set up alerts for critical errors, performance degradation, SLA violations, and other anomalies so your team can react quickly.
+## Known limitations
 
-## Resources
+These are deliberate scope decisions for this build, not oversights.
 
-Check out a few resources that may come in handy when working with NestJS:
+- **A failed Kafka publish is logged, not retried.** The post is stored in
+  PostgreSQL but never reaches followers' feeds or the search index. A
+  transactional outbox (writing the event in the same database transaction
+  and relaying it to Kafka) would close this gap.
+- **A long Redis outage sends fan-out messages to the DLQ.** Each fan-out
+  message exhausts its retries within a few seconds and is dead-lettered,
+  so posts made during the outage need a manual replay from
+  `post.created.dlq` once Redis is back. The same applies to the search
+  indexer and `post.created.search.dlq` during an Elasticsearch outage.
+- **Consumer lag can read 0 while messages are being dead-lettered.** Lag
+  measures whether a consumer keeps up, not whether it succeeds: a consumer
+  can drain its backlog straight into the DLQ. Growth of the DLQ topics is
+  the real failure signal; there is no alerting on it.
+- **Fixed-window rate limiting allows up to 2x the limit across a window
+  boundary.** An author can post the full limit at the end of one window
+  and again at the start of the next.
+- **Other scope limits:**
+  - no authentication; `authorId` and `userId` are taken from the request
+  - no unfollow
+  - offset pagination, not cursor pagination
+  - a single global celebrity threshold
+  - single-partition topics, so each consumer group processes messages one
+    at a time
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Auto-instrument your application with [NestJS Observer](https://observer.nestjs.com). Distributed tracing, metrics, and logging made easy. Error tracking and performance monitoring for your NestJS applications.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
+## Future scope
 
-## Support
+Intentionally not part of this build:
 
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
+- WebSocket push for real-time feed updates
+- Cursor-based pagination on feed reads
+- A basic metrics/observability dashboard
+- Unfollow
+- Authentication
+- A transactional outbox for the post write and the Kafka publish
 
-## Stay in touch
+## Development approach
 
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
+This project was built spec-first:
 
-## License
+- Durable decisions are written down before any code:
+  [architecture](context/architecture-context.md),
+  [code standards](context/code-standards.md) and
+  [scope](context/project-overview.md).
+- Each unit of work has a numbered feature spec in
+  [`context/feature-spec/`](context/feature-spec/) that locks its scope.
+- Code was written against those specs and reviewed against them.
+- [`context/progress-tracker.md`](context/progress-tracker.md) records what
+  was built for each spec, every deviation from a spec and why, and how
+  each part was verified.
 
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+Start there for the reasoning behind any part of the code.

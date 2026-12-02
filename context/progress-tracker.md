@@ -1599,6 +1599,112 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
   testing module logs only errors, so the app's own `Logger` lines don't
   appear in the E2E output; kafkajs's console lines do.
 
+#### Part 4 — README + architecture diagram
+
+- **Status:** Done
+- **What was built:** `README.md` rewritten from scratch (it was still the
+  Nest starter), with the spec's 8 sections in order:
+  1. What this is, and what makes fan-out hard.
+  2. Architecture: a Mermaid `flowchart LR` (plain syntax: quoted labels,
+     subgraphs, `<br/>` line breaks) showing the write path (API →
+     Postgres → Kafka), both consumers (fan-out → Redis, indexer →
+     Elasticsearch, each reading Postgres), both DLQ topics, and both read
+     paths (feed: Redis + Postgres; search: Elasticsearch). A short
+     walkthrough follows.
+  3. The 7 design decisions, each describing the built behavior,
+     including where the tracker records a deviation from a spec:
+     - producer retries (client `retries: 0`, producer `retries: 1`) and
+       the separate consumer client (spec 04 fixes)
+     - the `offset + limit` per-celebrity read window (spec 09 Part 1)
+     - malformed messages going straight to the DLQ (spec 09 Part 2)
+     - per-message offset resolution with per-batch commits (Part 3)
+     - `SEARCH_INDEXER_CONCURRENCY` having no effect (Part 3)
+     - a Lua script via `defineCommand` for the rate limiter (Part 4)
+     - the limiter counting an unknown `authorId` before the 404 (spec 08)
+  4. Running it locally.
+  5. Testing, including the flakiness note.
+  6. Known limitations, the spec's list.
+  7. Future scope, from `project-overview.md`.
+  8. Development approach, pointing to `context/` and the feature specs.
+
+  Prettier-clean; no personal details or job-search wording (checked by
+  search).
+- **Verified:**
+  - **Mermaid:** the Mermaid CLI (`mmdc`) is not installed, and installing
+    it falls under the external-tool rule, so the diagram is **not
+    machine-validated**. It uses only basic flowchart syntax; confirm it
+    renders on GitHub (Part 5 checklist).
+  - **Facts:** claims were checked against the code, the `engines` fields
+    and the broker:
+    - Node ≥ 22.12, from `@elastic/elasticsearch` (≥ 22) and Prisma
+      (`^22.12 || >=24`)
+    - topics are auto-created by the broker, 1 partition each, with no
+      `createTopics` in the code
+    - log lines and constants as quoted
+    - unit-test coverage reworded after finding that `PrismaService` and
+      the controllers have no specs
+  - **Running it locally**, followed step by step from a fresh `git clone`
+    of HEAD in the scratchpad (removed afterwards):
+    - Step 1 (`npm install`) worked.
+    - **Step 2 substituted:** no `.env` was created; the `.env.example`
+      values were passed as inline env vars to every later command.
+    - **Step 3** (`docker compose up -d`) was run from the repo, not the
+      clone. Compose names the project after the directory, so the clone
+      would have tried to start a second stack on the same ports. The
+      stack was already up; all four containers stayed `Running`,
+      unchanged. In the clone, `docker compose config` without the env
+      vars warned that `POSTGRES_USER`, `POSTGRES_PASSWORD`,
+      `KAFKA_LISTENERS` and others were unset, which is why `.env` must
+      come first.
+    - Step 4 (`npx prisma generate`) is required: `src/generated/` did not
+      exist in the clone.
+    - Step 5 (`npx prisma migrate deploy`) ran but reported "No pending
+      migrations", since this database is already migrated. Applying them
+      to an empty database was not exercised; it would need a reset of the
+      dev data.
+    - Step 6 (`npm run start:dev`) compiled with 0 errors. Postgres, Kafka,
+      Redis and Elasticsearch all logged `Connected to ...`, and both
+      consumers subscribed. `GET /docs` → 200 with 8 paths in
+      `/docs-json`.
+    - The README's "Try it" sequence (usernames given a run suffix, since
+      `alice`/`bob` may exist in this dev database): users 201, follow 201,
+      post 201; the post was in the follower's feed and found by
+      `search?q=pipeline`.
+- **Deviations from spec:** one, flagged: the spec lists
+  `docker compose up -d` before `cp .env.example .env`, but
+  `docker-compose.yml` reads its Postgres/Kafka settings from `.env`, so
+  the README puts `cp` first and says why. It also adds
+  `npx prisma generate`, which the spec's list doesn't mention but a fresh
+  clone needs.
+- **Bug found and fixed (shutdown hooks never enabled):**
+  - **Found while verifying the README:** stopping the dev server with
+    Ctrl+C (SIGINT to its process group) left both consumers in their
+    groups, not only `kill -9` as the Part 3 note said. Right after
+    SIGINT, both groups still had one member each; they emptied only once
+    the broker's 30s session timeout expired.
+  - **Cause:** `main.ts` never called `app.enableShutdownHooks()`, so on a
+    signal Nest exited without running any `onModuleDestroy`. None of the
+    existing cleanup ever ran on a normal stop: consumer and producer
+    disconnect, lag-monitor stop, Redis and Elasticsearch shutdown. The
+    E2E suite was unaffected because it calls `app.close()` directly.
+  - **Fix**, approved by the human as a bug fix, not a feature:
+    `app.enableShutdownHooks()` in `main.ts`, so SIGINT/SIGTERM run the
+    existing `onModuleDestroy` cleanup. No other change.
+  - **Verified:** started `npm run start:dev` from the repo, waited for
+    both consumers to subscribe (one member in each group), then sent
+    SIGINT to its process group. kafkajs logged `[Consumer] Stopped` for
+    both groups, the processes exited, and both groups had no active
+    members at the first check, 3s after the signal (mostly the time the
+    check itself takes), instead of ~30s.
+  - **README:** the Testing note now says a normal stop (Ctrl+C or SIGTERM)
+    leaves the groups immediately, and the ~30s wait applies only after an
+    unclean kill (`kill -9` or a crash).
+  - 183 unit tests and the E2E suite (4/4) pass after the fix; `tsc
+    --noEmit` and `prettier --check` clean.
+- **Approved by the human:** the README's step order
+  (`cp .env.example .env` before `docker compose up -d`, plus
+  `npx prisma generate`).
+
 ## Deferred decisions log
 
 Tracks decisions explicitly deferred from a context file to a later feature
