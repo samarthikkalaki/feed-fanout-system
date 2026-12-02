@@ -11,6 +11,10 @@ async function bootstrap() {
   const configService = app.get(ConfigService);
 
   configureApp(app);
+  // Run onModuleDestroy on SIGINT/SIGTERM (e.g. Ctrl+C), so the Kafka
+  // consumers leave their groups and the clients disconnect cleanly instead
+  // of lingering until the broker's session timeout.
+  app.enableShutdownHooks();
 
   // API docs (spec 10 Part 2): Swagger UI at GET /docs, the OpenAPI JSON at
   // GET /docs-json. Documentation only; no effect on routing or validation.
