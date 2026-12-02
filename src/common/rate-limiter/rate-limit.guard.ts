@@ -5,8 +5,8 @@ import { RedisService } from '../../redis/redis.service.js';
 type RateLimitDecision = { allowed: true } | { allowed: false; retryAfterSeconds: number };
 
 // Fixed-window counter per user (spec 08): INCR the user's key on every
-// request, set its EXPIRE on the first increment of a window, reject once the
-// count exceeds the limit. A burst of up to 2x the limit across a window
+// request, set its EXPIRE on the first increment of a window (atomically with
+// that INCR since spec 09 Part 4), reject once the count exceeds the limit. A burst of up to 2x the limit across a window
 // boundary is an accepted tradeoff of the algorithm, not a gap.
 @Injectable()
 export class RateLimitGuard implements CanActivate {
@@ -61,10 +61,9 @@ export class RateLimitGuard implements CanActivate {
   private async checkAndIncrement(userId: string): Promise<RateLimitDecision> {
     const key = `ratelimit:posts:${userId}`;
 
-    const count = await this.redis.incr(key);
-    if (count === 1) {
-      await this.redis.expire(key, this.windowSeconds);
-    }
+    // One atomic INCR + EXPIRE-on-first-increment (spec 09 Part 4): the key
+    // can't be left without a TTL, which would lock the user out for good.
+    const count = await this.redis.incrWithExpiry(key, this.windowSeconds);
 
     if (count <= this.maxPosts) {
       return { allowed: true };

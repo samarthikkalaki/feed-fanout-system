@@ -8,8 +8,8 @@ type MockRedisClient = EventEmitter & {
   zadd: ReturnType<typeof vi.fn>;
   zrange: ReturnType<typeof vi.fn>;
   zrevrange: ReturnType<typeof vi.fn>;
-  incr: ReturnType<typeof vi.fn>;
-  expire: ReturnType<typeof vi.fn>;
+  defineCommand: ReturnType<typeof vi.fn>;
+  incrWithExpiry: ReturnType<typeof vi.fn>;
   ttl: ReturnType<typeof vi.fn>;
   get: ReturnType<typeof vi.fn>;
   set: ReturnType<typeof vi.fn>;
@@ -22,8 +22,8 @@ function createMockClient(): MockRedisClient {
   emitter.zadd = vi.fn();
   emitter.zrange = vi.fn();
   emitter.zrevrange = vi.fn();
-  emitter.incr = vi.fn();
-  emitter.expire = vi.fn();
+  emitter.defineCommand = vi.fn();
+  emitter.incrWithExpiry = vi.fn();
   emitter.ttl = vi.fn();
   emitter.get = vi.fn();
   emitter.set = vi.fn();
@@ -151,18 +151,39 @@ describe('RedisService', () => {
     expect(mockClient.set).toHaveBeenCalledWith('processed:feed-fanout:post-1', '1', 'EX', 86400);
   });
 
-  it('delegates incr, expire, and ttl to the underlying client', async () => {
-    mockClient.incr.mockResolvedValue(1);
-    mockClient.expire.mockResolvedValue(1);
-    mockClient.ttl.mockResolvedValue(42);
+  it('registers incrWithExpiry as a one-key Lua script that INCRs and sets EXPIRE only when the count is 1', () => {
+    new RedisService(createConfigMock());
+
+    expect(mockClient.defineCommand).toHaveBeenCalledTimes(1);
+    const [name, definition] = mockClient.defineCommand.mock.calls[0] as [string, { numberOfKeys: number; lua: string }];
+    expect(name).toBe('incrWithExpiry');
+    expect(definition.numberOfKeys).toBe(1);
+    expect(definition.lua).toContain("redis.call('INCR', KEYS[1])");
+    expect(definition.lua).toMatch(/if count == 1 then\s+redis\.call\('EXPIRE', KEYS\[1\], ARGV\[1\]\)/);
+  });
+
+  it('incrWithExpiry runs the script in one call with the key and window, and returns the count', async () => {
+    mockClient.incrWithExpiry.mockResolvedValue(1);
 
     const service = new RedisService(createConfigMock());
 
-    await expect(service.incr('ratelimit:posts:user-1')).resolves.toBe(1);
-    expect(mockClient.incr).toHaveBeenCalledWith('ratelimit:posts:user-1');
+    await expect(service.incrWithExpiry('ratelimit:posts:user-1', 60)).resolves.toBe(1);
+    expect(mockClient.incrWithExpiry).toHaveBeenCalledTimes(1);
+    expect(mockClient.incrWithExpiry).toHaveBeenCalledWith('ratelimit:posts:user-1', 60);
+  });
 
-    await expect(service.expire('ratelimit:posts:user-1', 60)).resolves.toBe(1);
-    expect(mockClient.expire).toHaveBeenCalledWith('ratelimit:posts:user-1', 60);
+  it('incrWithExpiry rejects when Redis is unreachable, so callers can fail open', async () => {
+    mockClient.incrWithExpiry.mockRejectedValue(new Error("Stream isn't writeable and enableOfflineQueue options is false"));
+
+    const service = new RedisService(createConfigMock());
+
+    await expect(service.incrWithExpiry('ratelimit:posts:user-1', 60)).rejects.toThrow("Stream isn't writeable");
+  });
+
+  it('delegates ttl to the underlying client', async () => {
+    mockClient.ttl.mockResolvedValue(42);
+
+    const service = new RedisService(createConfigMock());
 
     await expect(service.ttl('ratelimit:posts:user-1')).resolves.toBe(42);
     expect(mockClient.ttl).toHaveBeenCalledWith('ratelimit:posts:user-1');

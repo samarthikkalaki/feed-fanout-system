@@ -96,9 +96,27 @@ Consumers look up follower lists and celebrity status themselves rather than
 the event carrying a follower list — keeps the event small and the producer
 ignorant of fan-out logic.
 
+Dead-letter topics (spec 09), one per consumer, each record carrying
+`originalPayload`, `errorMessage`, `failedAt`, `retryCount`, `consumerName`,
+`sourceTopic`, `sourcePartition` and `sourceOffset`:
+
+- `post.created.dlq` — fan-out (`feed-fanout`) messages that failed all retries
+- `post.created.search.dlq` — search indexing (`search-indexer`) messages
+  that failed all retries
+
+Replay is manual: republish `originalPayload` to `post.created`.
+
 ## Redis key structure
 
 - `feed:{userId}` — sorted set, member = `postId`, score = post timestamp
+- `celebrity_posts:{authorId}` — sorted set, member = `postId`, score = post
+  timestamp; written instead of follower feeds for authors at or above
+  `CELEBRITY_FOLLOWER_THRESHOLD`, merged into feeds at read time (spec 09)
+- `ratelimit:posts:{authorId}` — string counter for the fixed-window post
+  rate limit, created with a TTL of the window length (spec 08; atomic
+  increment-with-expiry since spec 09)
+- `processed:{consumerName}:{postId}` — string idempotency marker, set after
+  a consumer successfully processes a message, 24h TTL (spec 09)
 
 ## Elasticsearch index shape
 

@@ -975,7 +975,10 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
   guard a second job. The guard is now a literal fixed-window counter,
   exactly per the spec's algorithm section. Its test was removed, and the
   429 test now also asserts that `EXPIRE` is not called when rejecting.
-- **Known limitation (accepted, not fixed):** `INCR` and `EXPIRE` are two
+- **Known limitation — resolved by spec 09 Part 4:** the guard now calls
+  `RedisService.incrWithExpiry`, one Lua script that does the `INCR` and
+  the first-increment `EXPIRE` atomically, so a key can no longer be left
+  without a TTL. Original note, kept for history: `INCR` and `EXPIRE` are two
   separate commands, not one atomic step. If `EXPIRE` fails after a
   window's first `INCR` (e.g. Redis drops between the two calls), that
   user's key never expires. Their counter then keeps climbing forever, and
@@ -991,7 +994,7 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
 
 ### 09 - celebrity-threshold-and-resilience
 
-- **Status:** In progress — implemented in four separately committed parts
+- **Status:** Done — implemented in four separately committed parts
   (1: celebrity threshold + read-time merge; 2: shared retry/DLQ/idempotency
   handler; 3: `eachBatch` + concurrency cap + lag monitoring; 4: atomic
   rate-limiter window). One entry per part below, matching the commit
@@ -1333,6 +1336,73 @@ feed",...}` instead of a stack trace or a silent `[]`, and restarting
   progress (see interpretation 1). During a long Elasticsearch outage the
   search consumer drains its backlog into the DLQ at ~23.5s per message,
   and the posts need a manual replay afterwards, as for Redis in Part 2.
+- **Known limitation (accepted for MVP):** consumer lag can read 0 while
+  every message is being dead-lettered. Seen in check C: the search
+  backlog drained into `post.created.search.dlq` and lag dropped to 0
+  before Elasticsearch had recovered. Lag measures whether a consumer
+  keeps up, not whether it succeeds, so it alone doesn't signal failure;
+  growth of the DLQ topics does. DLQ alerting stays out of scope.
+
+#### Part 4 — atomic rate-limiter window
+
+- **Status:** Done
+- **What was built:**
+  - `RedisService.incrWithExpiry(key, seconds)` (new, generic, no
+    rate-limit logic): a Lua script that `INCR`s `KEYS[1]` and, when the
+    result is 1, `EXPIRE`s it for `ARGV[1]` seconds, returning the count.
+    Registered in the constructor with ioredis's
+    `defineCommand('incrWithExpiry', { numberOfKeys: 1, lua })`. ioredis
+    sends `EVAL` the first time on a connection, then `EVALSHA`, and falls
+    back to `EVAL` if Redis replies `NOSCRIPT` (e.g. after a Redis restart
+    empties the script cache). Redis runs a script atomically, so the two
+    commands can't be split.
+  - The `incr` and `expire` wrappers are removed (the guard was their only
+    caller); `ttl` stays for the 429 message.
+  - `RateLimitGuard.checkAndIncrement` calls
+    `incrWithExpiry(key, windowSeconds)` instead of `incr` + conditional
+    `expire`. Still a fixed-window counter; fail-open on any Redis error,
+    the `TTL` read on the rejection path and the 429 message are
+    unchanged.
+  - Tests: `redis.service.spec.ts` (script registered as a one-key command
+    that `INCR`s and `EXPIRE`s only when the count is 1; one call with key
+    and window returning the count; rejects when Redis is unreachable;
+    `ttl` delegation; the old `incr`/`expire` test removed);
+    `rate-limit.guard.spec.ts` (mocks switched to `incrWithExpiry`; asserts
+    one call carrying the window, including the configured 30s window) —
+    183 tests passing (was 180), `tsc --noEmit`, `oxlint` and `nest build`
+    clean.
+- **Verified live** (built app on port 3001 with `RATE_LIMIT_POSTS_MAX=3
+  RATE_LIMIT_POSTS_WINDOW_SECONDS=20` inline, `.env` not touched; no
+  `ratelimit:posts:*` keys and an empty script cache beforehand). All 4
+  checks passed:
+  1. First post by a new user → 201; `GET` = 1, `TTL` = 20. `MONITOR`
+     showed one `eval` from the app with `INCR` and `EXPIRE ... 20` run
+     inside it (`[lua]`); later requests were `evalsha` with only `INCR`
+     inside, and the first request of the next window `INCR` + `EXPIRE`.
+  2. Posts 2 and 3 → 201 (count 3); post 4 → 429 `Rate limit exceeded:
+     at most 3 posts per 20 seconds. Try again in 19 seconds.`, still 3
+     posts for that user in Postgres. After the window the key was gone and
+     the next post → 201 with count 1, TTL 20.
+  3. Redis stopped: `POST /posts` → 201 in 4ms with the
+     `Rate limit check failed for user ...; allowing request through`
+     warning. After Redis restarted (script cache empty), a new user's post
+     → 201 and its key had TTL 20.
+  4. `TTL` on every `ratelimit:posts:*` key after the run: 20 and 17, none
+     `-1`.
+- **Deviations from spec:** None. The spec says "via `EVAL`";
+  `defineCommand` uses `EVAL` first and `EVALSHA` after, with the same
+  script and atomicity (approach approved by the human).
+- **Notes:** The script sets the expiry only when the count is 1, exactly
+  as specified, so it doesn't repair a key left without a TTL by the old
+  two-command code. None existed when this was verified (no
+  `ratelimit:posts:*` keys at all); any such key would need a manual
+  `DEL`. Prettier reports these 4 files (and 35 across `src/`) as
+  unformatted; that predates this change (the same files fail at the
+  previous commit) and was left alone.
+- **Spec 09 complete:** `architecture-context.md` updated once, here: the
+  Redis key structure lists `feed:{userId}`, `celebrity_posts:{authorId}`,
+  `ratelimit:posts:{authorId}` and `processed:{consumerName}:{postId}`, and
+  the two DLQ topics are listed next to the Kafka event contract.
 
 ## Deferred decisions log
 

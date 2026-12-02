@@ -2,10 +2,26 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { ConfigService } from '@nestjs/config';
 import { Redis } from 'ioredis';
 
+// INCR a key and, when that INCR created it (result 1), set its expiry — in
+// one script, so Redis runs both atomically: a key can never be left
+// counting without a TTL (spec 09 Part 4).
+const INCR_WITH_EXPIRY_LUA = `
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+  redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return count
+`;
+
+// The client plus the custom command registered with defineCommand below.
+type RedisWithScripts = Redis & {
+  incrWithExpiry(key: string, seconds: number): Promise<number>;
+};
+
 @Injectable()
 export class RedisService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(RedisService.name);
-  private readonly client: Redis;
+  private readonly client: RedisWithScripts;
 
   constructor(private readonly configService: ConfigService) {
     this.client = new Redis(this.configService.getOrThrow<string>('REDIS_URL'), {
@@ -21,7 +37,11 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
       // Reconnection itself is unaffected — retryStrategy still retries in the
       // background; this only changes what a command does while it's waiting.
       enableOfflineQueue: false,
-    });
+    }) as RedisWithScripts;
+    // defineCommand sends EVALSHA and falls back to EVAL (which also caches
+    // the script) when Redis replies NOSCRIPT — e.g. on first use, or after a
+    // Redis restart empties the script cache.
+    this.client.defineCommand('incrWithExpiry', { numberOfKeys: 1, lua: INCR_WITH_EXPIRY_LUA });
     // ioredis emits 'error' on every connection-level failure (including
     // each retry while Redis is down); without a listener it falls back to
     // its own unhandled-event console warning instead of this service's
@@ -83,12 +103,10 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     await this.client.set(key, value, 'EX', seconds);
   }
 
-  async incr(key: string): Promise<number> {
-    return this.client.incr(key);
-  }
-
-  async expire(key: string, seconds: number): Promise<number> {
-    return this.client.expire(key, seconds);
+  // Increments `key` and returns the new value; if this call created the key
+  // (value 1), it also expires in `seconds`. Both happen atomically.
+  async incrWithExpiry(key: string, seconds: number): Promise<number> {
+    return this.client.incrWithExpiry(key, seconds);
   }
 
   async ttl(key: string): Promise<number> {

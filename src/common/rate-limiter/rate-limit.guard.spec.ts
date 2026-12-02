@@ -9,8 +9,7 @@ const KEY = `ratelimit:posts:${USER_ID}`;
 
 function createRedisMock() {
   return {
-    incr: vi.fn(),
-    expire: vi.fn().mockResolvedValue(1),
+    incrWithExpiry: vi.fn(),
     ttl: vi.fn(),
   };
 }
@@ -39,26 +38,25 @@ describe('RateLimitGuard', () => {
     guard = new RateLimitGuard(redis as unknown as RedisService, createConfigMock());
   });
 
-  it('allows the first request in a window and sets the window expiry', async () => {
-    redis.incr.mockResolvedValue(1);
+  it('counts each request with one atomic incrWithExpiry call carrying the window, and allows the first', async () => {
+    redis.incrWithExpiry.mockResolvedValue(1);
 
     await expect(guard.canActivate(createContext({ authorId: USER_ID }))).resolves.toBe(true);
 
-    expect(redis.incr).toHaveBeenCalledWith(KEY);
-    expect(redis.expire).toHaveBeenCalledWith(KEY, 60);
+    expect(redis.incrWithExpiry).toHaveBeenCalledTimes(1);
+    expect(redis.incrWithExpiry).toHaveBeenCalledWith(KEY, 60);
   });
 
-  it('allows requests up to the limit without resetting the expiry', async () => {
-    redis.incr.mockResolvedValue(5);
+  it('allows requests up to the limit without reading the TTL', async () => {
+    redis.incrWithExpiry.mockResolvedValue(5);
 
     await expect(guard.canActivate(createContext({ authorId: USER_ID }))).resolves.toBe(true);
 
-    expect(redis.expire).not.toHaveBeenCalled();
     expect(redis.ttl).not.toHaveBeenCalled();
   });
 
   it('rejects the request that crosses the limit with 429 and the time remaining in the window', async () => {
-    redis.incr.mockResolvedValue(6);
+    redis.incrWithExpiry.mockResolvedValue(6);
     redis.ttl.mockResolvedValue(42);
 
     const error = await guard.canActivate(createContext({ authorId: USER_ID })).catch((e: unknown) => e);
@@ -67,11 +65,10 @@ describe('RateLimitGuard', () => {
     expect((error as HttpException).getStatus()).toBe(HttpStatus.TOO_MANY_REQUESTS);
     expect((error as HttpException).message).toContain('Try again in 42 seconds');
     expect(redis.ttl).toHaveBeenCalledWith(KEY);
-    expect(redis.expire).not.toHaveBeenCalled();
   });
 
-  it('reports at least 1 second if the window expired between INCR and TTL', async () => {
-    redis.incr.mockResolvedValue(6);
+  it('reports at least 1 second if the window expired between the increment and TTL', async () => {
+    redis.incrWithExpiry.mockResolvedValue(6);
     redis.ttl.mockResolvedValue(-2);
 
     const error = await guard.canActivate(createContext({ authorId: USER_ID })).catch((e: unknown) => e);
@@ -82,7 +79,7 @@ describe('RateLimitGuard', () => {
   it('fails open and logs a warning when Redis throws', async () => {
     const warnSpy = vi.spyOn((guard as unknown as { logger: { warn: unknown } }).logger as never, 'warn');
     const redisError = new Error('Stream isn\'t writeable and enableOfflineQueue options is false');
-    redis.incr.mockRejectedValue(redisError);
+    redis.incrWithExpiry.mockRejectedValue(redisError);
 
     await expect(guard.canActivate(createContext({ authorId: USER_ID }))).resolves.toBe(true);
 
@@ -90,7 +87,7 @@ describe('RateLimitGuard', () => {
   });
 
   it('fails open when Redis throws after the counter was already over the limit', async () => {
-    redis.incr.mockResolvedValue(6);
+    redis.incrWithExpiry.mockResolvedValue(6);
     redis.ttl.mockRejectedValue(new Error('connection lost'));
 
     await expect(guard.canActivate(createContext({ authorId: USER_ID }))).resolves.toBe(true);
@@ -98,7 +95,7 @@ describe('RateLimitGuard', () => {
 
   it('logs a warning when the limit is hit', async () => {
     const warnSpy = vi.spyOn((guard as unknown as { logger: { warn: unknown } }).logger as never, 'warn');
-    redis.incr.mockResolvedValue(6);
+    redis.incrWithExpiry.mockResolvedValue(6);
     redis.ttl.mockResolvedValue(10);
 
     await guard.canActivate(createContext({ authorId: USER_ID })).catch(() => undefined);
@@ -111,7 +108,7 @@ describe('RateLimitGuard', () => {
     async (body) => {
       await expect(guard.canActivate(createContext(body))).resolves.toBe(true);
 
-      expect(redis.incr).not.toHaveBeenCalled();
+      expect(redis.incrWithExpiry).not.toHaveBeenCalled();
     },
   );
 
@@ -120,11 +117,11 @@ describe('RateLimitGuard', () => {
       redis as unknown as RedisService,
       createConfigMock({ RATE_LIMIT_POSTS_MAX: '2', RATE_LIMIT_POSTS_WINDOW_SECONDS: '30' }),
     );
-    redis.incr.mockResolvedValueOnce(1).mockResolvedValueOnce(3);
+    redis.incrWithExpiry.mockResolvedValueOnce(1).mockResolvedValueOnce(3);
     redis.ttl.mockResolvedValue(30);
 
     await expect(guard.canActivate(createContext({ authorId: USER_ID }))).resolves.toBe(true);
-    expect(redis.expire).toHaveBeenCalledWith(KEY, 30);
+    expect(redis.incrWithExpiry).toHaveBeenCalledWith(KEY, 30);
     await expect(guard.canActivate(createContext({ authorId: USER_ID }))).rejects.toThrow(
       'at most 2 posts per 30 seconds',
     );
